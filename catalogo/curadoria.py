@@ -1,0 +1,285 @@
+from dataclasses import dataclass
+from datetime import timedelta
+from decimal import Decimal, ROUND_HALF_UP
+from statistics import median
+
+from django.conf import settings
+from django.utils import timezone
+from django.utils.formats import number_format
+
+from .models import EstadoPublicacao, LinkAfiliado, Oferta, Plataforma, Publicacao
+
+
+JANELA_HISTORICO_DIAS = 30
+MINIMO_DIAS_DISTINTOS_MEDIANA = 7
+JANELA_QUARENTENA_HORAS = 72
+JANELA_VALIDADE_OBSERVACAO_HORAS = 6
+FATOR_QUEDA_REPUBLICACAO = Decimal("0.90")
+
+
+def formatar_reais(valor: Decimal) -> str:
+    return number_format(valor, decimal_pos=2, use_l10n=True, force_grouping=True)
+
+
+@dataclass(frozen=True)
+class ResumoHistoricoPreco:
+    mediana_30d: Decimal | None
+    dias_distintos: int
+    queda_comprovada: bool
+    economia_reais: Decimal | None
+    queda_percentual: int | None
+
+
+@dataclass(frozen=True)
+class AnaliseOferta:
+    ultima_observacao: object | None
+    historico: ResumoHistoricoPreco
+    frases_verificaveis: tuple[str, ...]
+    motivo_selecao: str
+
+
+@dataclass(frozen=True)
+class DiagnosticoPublicacao:
+    ultima_observacao: object | None
+    link_ativo: LinkAfiliado | None
+    bloqueios: tuple[str, ...]
+    deve_voltar_revisao: bool
+    motivo_retorno_revisao: str
+    motivo_republicacao: str
+
+    @property
+    def pronta(self) -> bool:
+        return not self.bloqueios and not self.deve_voltar_revisao
+
+
+def _quantizar_centavos(valor) -> Decimal:
+    return Decimal(str(valor)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def calcular_historico_30_dias(oferta: Oferta, referencia_obs=None) -> ResumoHistoricoPreco:
+    obs_ref = referencia_obs or oferta.observacoes.order_by("-observado_em").first()
+    if obs_ref is None:
+        return ResumoHistoricoPreco(None, 0, False, None, None)
+
+    inicio = obs_ref.observado_em - timedelta(days=JANELA_HISTORICO_DIAS)
+    amostras = oferta.observacoes.filter(
+        observado_em__gte=inicio,
+        observado_em__lte=obs_ref.observado_em,
+    ).values_list("observado_em", "preco")
+
+    por_dia: dict = {}
+    for instante, preco in amostras:
+        dia = timezone.localtime(instante).date()
+        por_dia.setdefault(dia, []).append(preco)
+
+    dias_distintos = len(por_dia)
+    if not por_dia:
+        return ResumoHistoricoPreco(None, 0, False, None, None)
+
+    medianas_diarias = [_quantizar_centavos(median(valores)) for valores in por_dia.values()]
+    mediana_30d = _quantizar_centavos(median(medianas_diarias))
+    queda_comprovada = (
+        dias_distintos >= MINIMO_DIAS_DISTINTOS_MEDIANA and obs_ref.preco < mediana_30d
+    )
+    if not queda_comprovada:
+        return ResumoHistoricoPreco(mediana_30d, dias_distintos, False, None, None)
+
+    economia = mediana_30d - obs_ref.preco
+    percentual = int(
+        ((economia / mediana_30d) * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
+    return ResumoHistoricoPreco(mediana_30d, dias_distintos, True, economia, percentual)
+
+
+def analisar_sinais_oferta(oferta: Oferta) -> AnaliseOferta:
+    ultimas = list(oferta.observacoes.order_by("-observado_em")[:2])
+    if not ultimas:
+        vazio = ResumoHistoricoPreco(None, 0, False, None, None)
+        return AnaliseOferta(None, vazio, (), "Oferta sem observações registradas.")
+
+    atual = ultimas[0]
+    anterior = ultimas[1] if len(ultimas) > 1 else None
+    historico = calcular_historico_30_dias(oferta, referencia_obs=atual)
+
+    frases: list[str] = []
+    if historico.queda_comprovada and historico.mediana_30d is not None:
+        frases.append(
+            f"A mediana que observamos para esta versão nos últimos 30 dias foi de "
+            f"R$ {formatar_reais(historico.mediana_30d)} (queda de {historico.queda_percentual}%)."
+        )
+
+    if (
+        anterior is not None
+        and anterior.categoria == atual.categoria
+        and anterior.posicao is not None
+        and atual.posicao is not None
+        and anterior.posicao > atual.posicao
+    ):
+        frases.append(
+            f"Subiu da {anterior.posicao}ª para a {atual.posicao}ª posição entre os mais vendidos de {atual.categoria}."
+        )
+    elif atual.posicao is not None:
+        frases.append(f"Está na {atual.posicao}ª posição no ranking de {atual.categoria}.")
+
+    if frases:
+        motivo = " ".join(frases)
+    else:
+        motivo = f"Preço conferido em R$ {formatar_reais(atual.preco)} na categoria {atual.categoria}."
+
+    return AnaliseOferta(atual, historico, tuple(frases), motivo)
+
+
+def montar_mensagem_oferta(
+    oferta: Oferta,
+    link_afiliado: LinkAfiliado | None = None,
+    *,
+    analise: AnaliseOferta | None = None,
+    placeholder_link: str = "[vincule o link oficial de afiliado]",
+) -> str:
+    sinais = analise or analisar_sinais_oferta(oferta)
+    atual = sinais.ultima_observacao
+    if atual is None:
+        return ""
+
+    variante = oferta.variante.strip()
+    sufixo_variante = f" ({variante})" if variante and variante.lower() != "padrao" else ""
+    destino_loja = (
+        "no Mercado Livre" if oferta.plataforma == Plataforma.MERCADO_LIVRE else "na Shopee"
+    )
+    instante_local = timezone.localtime(atual.observado_em)
+    url_saida = link_afiliado.url_afiliado if link_afiliado is not None else placeholder_link
+
+    linhas = [
+        f"Publicidade · {atual.categoria}",
+        f"{atual.titulo}{sufixo_variante} — R$ {formatar_reais(atual.preco)}.",
+    ]
+    if sinais.frases_verificaveis:
+        linhas.append(" ".join(sinais.frases_verificaveis))
+    linhas.extend(
+        [
+            f"Conferido em {instante_local:%d/%m/%Y} às {instante_local:%H}h{instante_local:%M}.",
+            f"Ver {destino_loja} → {url_saida}",
+            "Posso receber comissão se você comprar por este link.",
+        ]
+    )
+    return "\n".join(linhas)
+
+
+def obter_horas_validade_observacao() -> int:
+    return max(1, int(getattr(settings, "ACHADINHOS_VALIDADE_OBSERVACAO_HORAS", JANELA_VALIDADE_OBSERVACAO_HORAS)))
+
+
+def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> DiagnosticoPublicacao:
+    instante = agora or timezone.now()
+    oferta = publicacao.oferta
+    canal = publicacao.canal
+    bloqueios: list[str] = []
+    deve_voltar = False
+    motivo_retorno = ""
+    motivo_republicacao = ""
+
+    if publicacao.estado in {EstadoPublicacao.DESCARTADA, EstadoPublicacao.EXPIRADA}:
+        bloqueios.append(f"A publicação já está {publicacao.get_estado_display().lower()}.")
+    elif publicacao.estado == EstadoPublicacao.ENVIO_INCERTO:
+        bloqueios.append(
+            "Há uma tentativa de envio com resultado incerto neste canal. Confira se a mensagem saiu antes de confirmar ou liberar nova tentativa."
+        )
+
+    if not canal.ativo:
+        bloqueios.append("O canal de destino está inativo.")
+    if not canal.aceita_plataforma(oferta.plataforma):
+        bloqueios.append("O canal de destino não está habilitado para a plataforma desta oferta.")
+
+    horas_validade = obter_horas_validade_observacao()
+    limite_validade = instante - timedelta(hours=horas_validade)
+
+    ultima = oferta.observacoes.order_by("-observado_em").first()
+    if ultima is None:
+        bloqueios.append("A oferta não possui observações registradas.")
+    else:
+        if not ultima.disponivel:
+            bloqueios.append("A variante está indisponível na última observação.")
+        if ultima.elegivel is not True:
+            bloqueios.append(
+                "Confirme a elegibilidade para comissão na última observação antes de aprovar ou publicar."
+            )
+        if ultima.preco > publicacao.preco_referencia:
+            deve_voltar = True
+            motivo_retorno = (
+                f"O preço subiu de R$ {formatar_reais(publicacao.preco_referencia)} "
+                f"para R$ {formatar_reais(ultima.preco)} na coleta mais recente."
+            )
+        elif (
+            publicacao.busca_origem_id
+            and not publicacao.busca_origem.resultados().filter(pk=oferta.pk).exists()
+        ):
+            deve_voltar = True
+            motivo_retorno = (
+                f"A oferta deixou de atender aos filtros da busca '{publicacao.busca_origem.nome}'."
+            )
+        elif ultima.observado_em < limite_validade:
+            coleta_local = timezone.localtime(ultima.observado_em)
+            aviso_idade = (
+                f"A última conferência desta oferta venceu "
+                f"(observada em {coleta_local:%d/%m/%Y} às {coleta_local:%H}h{coleta_local:%M}, "
+                f"validade máxima de {horas_validade}h)."
+            )
+            if publicacao.estado == EstadoPublicacao.APROVADA:
+                deve_voltar = True
+                motivo_retorno = aviso_idade
+            else:
+                bloqueios.append(f"{aviso_idade} Registre uma nova observação antes de aprovar ou publicar.")
+
+    link_ativo = (
+        oferta.links_afiliado.select_related("conta")
+        .filter(canal=canal, ativo=True)
+        .first()
+    )
+    if link_ativo is None:
+        bloqueios.append("Não há link oficial de afiliado ativo para esta oferta neste canal.")
+    elif not link_ativo.conta.ativa:
+        bloqueios.append("A conta de afiliado associada ao link está inativa.")
+
+    if ultima is not None:
+        limite_quarentena = instante - timedelta(hours=JANELA_QUARENTENA_HORAS)
+        anterior_recente = (
+            Publicacao.objects.exclude(pk=publicacao.pk)
+            .filter(
+                oferta=oferta,
+                canal=canal,
+                estado__in=[EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA],
+                publicada_em__isnull=False,
+                publicada_em__gte=limite_quarentena,
+            )
+            .order_by("-publicada_em")
+            .first()
+        )
+        if anterior_recente is not None:
+            teto_queda = (anterior_recente.preco_referencia * FATOR_QUEDA_REPUBLICACAO).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            if ultima.preco <= teto_queda:
+                queda_pct = int(
+                    (
+                        ((anterior_recente.preco_referencia - ultima.preco) / anterior_recente.preco_referencia)
+                        * Decimal("100")
+                    ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                )
+                motivo_republicacao = (
+                    f"Nova queda de {queda_pct}% em relação à publicação anterior de "
+                    f"R$ {formatar_reais(anterior_recente.preco_referencia)} dentro da janela de 72h."
+                )
+            else:
+                bloqueios.append(
+                    f"Oferta já publicada neste canal há menos de {JANELA_QUARENTENA_HORAS}h "
+                    f"(R$ {formatar_reais(anterior_recente.preco_referencia)}) sem nova queda mínima de 10%."
+                )
+
+    return DiagnosticoPublicacao(
+        ultima_observacao=ultima,
+        link_ativo=link_ativo,
+        bloqueios=tuple(bloqueios),
+        deve_voltar_revisao=deve_voltar,
+        motivo_retorno_revisao=motivo_retorno,
+        motivo_republicacao=motivo_republicacao,
+    )

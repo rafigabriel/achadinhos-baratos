@@ -1,0 +1,32 @@
+{% extends "admin/change_form.html" %}
+{% load admin_urls %}
+
+{% block form_top %}
+  {{ block.super }}
+  {% if oferta_apoio %}
+    <fieldset class="module aligned">
+      <h2>Apoio para geração no portal oficial</h2>
+      <div class="form-row">
+        <p>
+          <strong>Oferta:</strong> {{ oferta_apoio.titulo }} · {{ oferta_apoio.variante }}
+          ({{ oferta_apoio.get_plataforma_display }})
+        </p>
+        <p>
+          <strong>URL original para converter no portal:</strong>
+          <a href="{{ oferta_apoio.url }}" target="_blank" rel="noopener noreferrer">{{ oferta_apoio.url }}</a>
+        </p>
+        <p class="help">
+          Gere o link oficial na sua conta de afiliado (com etiqueta no Mercado Livre ou Sub_id na Shopee) e cole o endereço resultante em <strong>Link oficial de afiliado</strong>.
+        </p>
+        {% if links_existentes %}
+          <p>
+            <strong>Links ativos já registrados para esta oferta:</strong>
+            {% for item in links_existentes %}
+              <a href="{% url 'admin:catalogo_linkafiliado_change' item.pk %}">{{ item.canal.nome }}{% if item.etiqueta %} ({{ item.etiqueta }}){% endif %}</a>{% if not forloop.last %}, {% endif %}
+            {% endfor %}
+          </p>
+        {% endif %}
+      </div>
+    </fieldset>
+  {% endif %}
+{% endblock %}

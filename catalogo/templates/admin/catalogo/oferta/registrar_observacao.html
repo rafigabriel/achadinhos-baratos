@@ -1,0 +1,59 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Início</a> &rsaquo;
+    <a href="{% url 'admin:catalogo_oferta_changelist' %}">Ofertas</a> &rsaquo;
+    {% if oferta_base %}
+      <a href="{% url 'admin:catalogo_oferta_change' oferta_base.pk %}">{{ oferta_base.titulo }}</a> &rsaquo; Nova observação
+    {% else %}
+      Registrar observação
+    {% endif %}
+  </div>
+{% endblock %}
+
+{% block content %}
+  <div id="content-main">
+    <p>
+      Informe os dados conferidos diretamente no anúncio oficial. A combinação de
+      <strong>plataforma + ID do anúncio + ID do vendedor + variante</strong> identifica a oferta e preserva o histórico.
+    </p>
+    {% if oferta_base %}
+      <p>
+        Anúncio atual: <a href="{{ oferta_base.url }}" target="_blank" rel="noopener noreferrer">{{ oferta_base.url }}</a>
+      </p>
+    {% endif %}
+
+    <form method="post" novalidate>
+      {% csrf_token %}
+      {% if form.errors %}
+        <p class="errornote">Corrija os erros destacados abaixo.</p>
+        {{ form.non_field_errors }}
+      {% endif %}
+
+      <fieldset class="module aligned">
+        {% for field in form %}
+          <div class="form-row{% if field.errors %} errors{% endif %}">
+            {{ field.errors }}
+            <div class="flex-container">
+              {{ field.label_tag }}
+              {{ field }}
+            </div>
+            {% if field.help_text %}
+              <div class="help">{{ field.help_text }}</div>
+            {% endif %}
+          </div>
+        {% endfor %}
+      </fieldset>
+
+      <div class="submit-row">
+        <input type="submit" value="Salvar observação" class="default" name="_salvar">
+        {% if pode_adicionar_link %}
+          <input type="submit" value="Salvar e vincular link de afiliado" name="_vincular_link">
+        {% endif %}
+        <a href="{% url 'admin:catalogo_oferta_changelist' %}" class="closelink">Cancelar</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}

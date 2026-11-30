@@ -1,0 +1,151 @@
+{% extends "admin/change_form.html" %}
+{% load admin_urls %}
+
+{% block form_top %}
+  {{ block.super }}
+  {% if publicacao_obj %}
+    <fieldset class="module aligned">
+      <h2>Diagnóstico da curadoria</h2>
+      <div class="form-row">
+        <p>
+          <strong>Oferta:</strong> {{ publicacao_obj.oferta.titulo }} · {{ publicacao_obj.oferta.variante }}
+          ({{ publicacao_obj.oferta.get_plataforma_display }}) ·
+          <a href="{{ publicacao_obj.oferta.url }}" target="_blank" rel="noopener noreferrer">Abrir anúncio original</a>
+          · <a href="{% url 'admin:catalogo_oferta_registrar_variante' publicacao_obj.oferta_id %}">Registrar nova conferência de preço</a>
+        </p>
+        {% if analise_oferta.ultima_observacao %}
+          <p>
+            <strong>Última coleta:</strong> {{ analise_oferta.ultima_observacao.observado_em|date:"d/m/Y H:i" }} ·
+            R$ {{ analise_oferta.ultima_observacao.preco|floatformat:"2" }} ·
+            Disponível: {{ analise_oferta.ultima_observacao.disponivel|yesno:"Sim,Não" }} ·
+            Elegível: {{ analise_oferta.ultima_observacao.elegivel|yesno:"Sim,Não,Desconhecida" }} ·
+            Histórico 30 dias: {{ analise_oferta.historico.dias_distintos }} dia{{ analise_oferta.historico.dias_distintos|pluralize:"s" }} distinto{{ analise_oferta.historico.dias_distintos|pluralize:"s" }}
+            {% if analise_oferta.historico.mediana_30d %}
+              (mediana diária R$ {{ analise_oferta.historico.mediana_30d|floatformat:"2" }}{% if not analise_oferta.historico.queda_comprovada %}, mínimo de 7 dias distintos para anunciar queda histórica{% endif %})
+            {% endif %}
+          </p>
+        {% endif %}
+
+        {% if em_incerteza %}
+          <div class="errornote">
+            <strong>Envio com resultado incerto — conferência obrigatória antes de reenviar:</strong>
+            <p style="margin-top: 6px;">{{ publicacao_obj.detalhe_incerteza }}</p>
+            <p style="margin-top: 6px;">
+              Abra o canal e verifique se a mensagem apareceu:
+              se <strong>apareceu</strong>, informe opcionalmente o <em>ID da mensagem no canal</em> abaixo e clique em
+              <strong>Confirmar que saiu no canal</strong>;
+              se <strong>não apareceu</strong>, clique em <strong>Não saiu no canal (liberar reenvio)</strong>.
+            </p>
+          </div>
+        {% endif %}
+
+        {% if not diagnostico.link_ativo and pode_vincular_link %}
+          <p>
+            <a class="button" href="{% url 'admin:catalogo_linkafiliado_add' %}?oferta={{ publicacao_obj.oferta_id }}&amp;canal={{ publicacao_obj.canal_id }}">
+              Vincular link oficial para este canal
+            </a>
+          </p>
+        {% endif %}
+
+        {% if diagnostico.deve_voltar_revisao and aberta_para_curadoria %}
+          <p class="errornote">{{ diagnostico.motivo_retorno_revisao }}</p>
+        {% endif %}
+
+        {% if diagnostico.bloqueios and aberta_para_curadoria %}
+          <div class="errornote">
+            <strong>Pendências antes de aprovar ou publicar:</strong>
+            <ul>
+              {% for pendencia in diagnostico.bloqueios %}
+                <li>{{ pendencia }}</li>
+              {% endfor %}
+            </ul>
+          </div>
+        {% elif aberta_para_curadoria %}
+          <p class="help">
+            <strong>Prontidão confirmada:</strong> conferência recente, estoque, elegibilidade, canal e link oficial validados para envio.
+            {% if diagnostico.motivo_republicacao %}{{ diagnostico.motivo_republicacao }}{% endif %}
+          </p>
+        {% endif %}
+
+        {% if eh_telegram and not telegram_pronto and aberta_para_curadoria %}
+          <p class="help">
+            <strong>Telegram pendente de configuração:</strong> enquanto o endereço do canal e a variável
+            <code>ACHADINHOS_TELEGRAM_TOKEN</code> não estiverem preenchidos, você já pode revisar, aprovar, copiar a mensagem abaixo ou registrar publicação manual.
+          </p>
+        {% endif %}
+      </div>
+    </fieldset>
+
+    {% if publicacao_obj.texto_mensagem %}
+      <fieldset class="module aligned">
+        <h2>Mensagem pronta para WhatsApp / cópia rápida</h2>
+        <div class="form-row">
+          <textarea id="mensagem-pronta-copia" rows="7" cols="80" readonly style="width: 100%; max-width: 720px;">{{ publicacao_obj.texto_mensagem }}</textarea>
+          <p style="margin-top: 8px;">
+            <button type="button" class="button" id="botao-copiar-mensagem">Copiar mensagem</button>
+            <span id="aviso-copia-mensagem" style="margin-left: 8px;" aria-live="polite"></span>
+          </p>
+        </div>
+      </fieldset>
+      <script>
+        (function () {
+          var botao = document.getElementById("botao-copiar-mensagem");
+          var area = document.getElementById("mensagem-pronta-copia");
+          var aviso = document.getElementById("aviso-copia-mensagem");
+          if (!botao || !area) return;
+          botao.addEventListener("click", function () {
+            var informar = function (msg) { if (aviso) aviso.textContent = msg; };
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(area.value).then(function () {
+                informar("Mensagem copiada para a área de transferência.");
+              }).catch(function () {
+                area.select();
+                document.execCommand("copy");
+                informar("Mensagem selecionada e copiada.");
+              });
+            } else {
+              area.select();
+              document.execCommand("copy");
+              informar("Mensagem copiada.");
+            }
+          });
+        })();
+      </script>
+    {% endif %}
+  {% endif %}
+{% endblock %}
+
+{% block submit_buttons_bottom %}
+  {% if not publicacao_obj %}
+    {{ block.super }}
+  {% else %}
+    <div class="submit-row">
+      {% if has_change_permission %}
+        {% if aberta_para_curadoria %}
+          <input type="submit" value="Salvar rascunho" name="_continue">
+          <input type="submit" value="Regerar mensagem padrão" name="_regerar_texto">
+          {% if publicacao_obj.estado == "em_revisao" %}
+            <input type="submit" value="Aprovar publicação" class="default" name="_aprovar">
+          {% endif %}
+          {% if eh_telegram %}
+            <input type="submit" value="Publicar no Telegram" class="default" name="_publicar_telegram">
+          {% endif %}
+          <input type="submit" value="Confirmar publicação manual / WhatsApp" name="_publicar_manual">
+          <input type="submit" value="Descartar oferta" name="_descartar">
+        {% elif em_incerteza %}
+          <input type="submit" value="Confirmar que saiu no canal" class="default" name="_confirmar_incerto">
+          <input type="submit" value="Não saiu no canal (liberar reenvio)" name="_liberar_incerto">
+        {% elif ja_publicada %}
+          <input type="submit" value="Salvar observação" name="_continue">
+          {% if eh_telegram and publicacao_obj.id_mensagem_externa %}
+            <input type="submit" value="Encerrar e atualizar no Telegram" name="_encerrar_telegram">
+          {% endif %}
+          <input type="submit" value="Marcar como expirada" name="_encerrar">
+        {% else %}
+          <input type="submit" value="Salvar observação" name="_continue">
+        {% endif %}
+      {% endif %}
+      <a href="{% url 'admin:catalogo_publicacao_changelist' %}" class="closelink">Voltar à fila</a>
+    </div>
+  {% endif %}
+{% endblock %}

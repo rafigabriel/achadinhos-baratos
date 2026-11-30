@@ -1,0 +1,44 @@
+[
+  {
+    "plataforma": "mercado_livre",
+    "anuncio_id": "demo-ml-100",
+    "vendedor_id": "loja-demo-ml",
+    "variante": "inox-127v",
+    "titulo": "Chaleira elétrica de demonstração 1,7 L",
+    "categoria": "Casa e cozinha",
+    "url": "https://produto.mercadolivre.com.br/MLB-0000000000-exemplo-chaleira",
+    "observado_em": "2026-11-27T10:00:00-03:00",
+    "preco": "109.90",
+    "disponivel": true,
+    "posicao": 15,
+    "elegivel": true
+  },
+  {
+    "plataforma": "mercado_livre",
+    "anuncio_id": "demo-ml-100",
+    "vendedor_id": "loja-demo-ml",
+    "variante": "inox-127v",
+    "titulo": "Chaleira elétrica de demonstração 1,7 L",
+    "categoria": "Casa e cozinha",
+    "url": "https://produto.mercadolivre.com.br/MLB-0000000000-exemplo-chaleira",
+    "observado_em": "2026-11-28T10:00:00-03:00",
+    "preco": "89.90",
+    "disponivel": true,
+    "posicao": 6,
+    "elegivel": true
+  },
+  {
+    "plataforma": "shopee",
+    "anuncio_id": "demo-sh-200",
+    "vendedor_id": "loja-demo-sh",
+    "variante": "padrao",
+    "titulo": "Balança de cozinha de demonstração",
+    "categoria": "Casa e cozinha",
+    "url": "https://shopee.com.br/product/0/0",
+    "observado_em": "2026-11-28T11:00:00-03:00",
+    "preco": "39.90",
+    "disponivel": true,
+    "posicao": null,
+    "elegivel": null
+  }
+]

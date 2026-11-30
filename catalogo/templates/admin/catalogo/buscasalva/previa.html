@@ -1,0 +1,88 @@
+{% extends "admin/base_site.html" %}
+{% load admin_urls %}
+
+{% block breadcrumbs %}
+  <div class="breadcrumbs">
+    <a href="{% url 'admin:index' %}">Início</a> &rsaquo;
+    <a href="{% url opts|admin_urlname:'changelist' %}">Buscas salvas</a> &rsaquo;
+    <a href="{% url opts|admin_urlname:'change' busca.pk %}">{{ busca.nome }}</a> &rsaquo; Resultados
+  </div>
+{% endblock %}
+
+{% block content %}
+  <details>
+    <summary>Filtros desta busca</summary>
+    <ul>
+      <li>Plataforma: {{ busca.get_plataforma_display|default:"Todas" }}</li>
+      {% if busca.categoria %}<li>Categoria: {{ busca.categoria }}</li>{% endif %}
+      {% if busca.termo %}<li>Termo no título: {{ busca.termo }}</li>{% endif %}
+      {% if busca.preco_maximo %}<li>Preço máximo: R$ {{ busca.preco_maximo|floatformat:"2" }}</li>{% endif %}
+      {% if busca.posicao_maxima %}<li>Posição máxima: {{ busca.posicao_maxima }}</li>{% endif %}
+      {% if busca.subida_minima %}<li>Ganho mínimo de posições: {{ busca.subida_minima }}</li>{% endif %}
+      {% if busca.apenas_disponiveis %}<li>Apenas ofertas disponíveis</li>{% endif %}
+      {% if busca.apenas_elegiveis %}<li>Apenas ofertas com elegibilidade confirmada</li>{% endif %}
+      {% if busca.canal_destino %}<li>Canal de destino padrão: {{ busca.canal_destino.nome }}</li>{% endif %}
+    </ul>
+  </details>
+  <p>{{ pagina.paginator.count }} oferta{{ pagina.paginator.count|pluralize:"s" }} encontrada{{ pagina.paginator.count|pluralize:"s" }} nos dados importados.</p>
+  {% if pagina.object_list %}
+    <table>
+      <caption class="visually-hidden">Ofertas que atendem aos filtros da busca</caption>
+      <thead>
+        <tr>
+          <th scope="col">Oferta</th><th scope="col">Plataforma</th><th scope="col">Variante</th>
+          <th scope="col">Preço</th><th scope="col">Ranking</th><th scope="col">Ganho de posições</th>
+          <th scope="col">Elegível</th><th scope="col">Disponível</th><th scope="col">Última coleta</th>
+          {% if pode_ver_links or pode_vincular_link %}<th scope="col">Link oficial</th>{% endif %}
+          {% if pode_adicionar_publicacao or pode_editar_publicacao %}<th scope="col">Curadoria</th>{% endif %}
+        </tr>
+      </thead>
+      <tbody>
+        {% for oferta in pagina %}
+          <tr>
+            <td><a href="{% url 'admin:catalogo_oferta_change' oferta.pk %}">{{ oferta.titulo }}</a></td>
+            <td>{{ oferta.get_plataforma_display }}</td><td>{{ oferta.variante|default:"—" }}</td>
+            <td>R$ {{ oferta.preco_atual|floatformat:"2" }}</td><td>{{ oferta.posicao_atual|default_if_none:"—" }}</td>
+            <td>{{ oferta.subida|default_if_none:"—" }}</td><td>{{ oferta.elegivel_atual|yesno:"Sim,Não,Desconhecida" }}</td>
+            <td>{{ oferta.disponivel_atual|yesno:"Sim,Não,Desconhecida" }}</td><td>{{ oferta.ultima_coleta|date:"d/m/Y H:i" }}</td>
+            {% if pode_ver_links or pode_vincular_link %}
+              <td>
+                {% if pode_ver_links %}{{ oferta.tem_link_ativo|yesno:"Ativo,Pendente" }}{% endif %}
+                {% if pode_vincular_link %}
+                  {% if pode_ver_links %} · {% endif %}
+                  <a href="{% url 'admin:catalogo_linkafiliado_add' %}?oferta={{ oferta.pk }}{% if busca.canal_destino_id %}&amp;canal={{ busca.canal_destino_id }}{% endif %}">Vincular link</a>
+                {% endif %}
+              </td>
+            {% endif %}
+            {% if pode_adicionar_publicacao or pode_editar_publicacao %}
+              <td>
+                {% if busca.canal_destino_id and oferta.publicacao_aberta_id %}
+                  <a href="{% url 'admin:catalogo_publicacao_change' oferta.publicacao_aberta_id %}">Abrir revisão</a>
+                {% elif busca.canal_destino_id and pode_adicionar_publicacao %}
+                  <form method="post" action="{% url 'admin:catalogo_buscasalva_enfileirar' busca.pk oferta.pk %}" style="display:inline;">
+                    {% csrf_token %}
+                    <button type="submit" class="button">Enviar à curadoria</button>
+                  </form>
+                {% elif pode_adicionar_publicacao %}
+                  <a href="{% url 'admin:catalogo_publicacao_add' %}?oferta={{ oferta.pk }}&amp;busca_origem={{ busca.pk }}">Escolher canal</a>
+                {% else %}
+                  —
+                {% endif %}
+              </td>
+            {% endif %}
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% if pagina.has_other_pages %}
+      <nav aria-label="Paginação">
+        {% if pagina.has_previous %}<a href="?pagina={{ pagina.previous_page_number }}">Anterior</a> · {% endif %}
+        Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}
+        {% if pagina.has_next %} · <a href="?pagina={{ pagina.next_page_number }}">Próxima</a>{% endif %}
+      </nav>
+    {% endif %}
+  {% else %}
+    <p>Confira se as ofertas foram importadas ou ajuste os filtros da busca.</p>
+  {% endif %}
+  <p><a href="{% url opts|admin_urlname:'change' busca.pk %}">Voltar à configuração da busca</a></p>
+{% endblock %}
