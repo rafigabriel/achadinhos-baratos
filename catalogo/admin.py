@@ -10,6 +10,7 @@ from django.urls import path, reverse
 from django.utils.formats import number_format
 from django.utils.html import format_html
 
+from .admin_coleta import ExecucaoColetaAdmin
 from .curadoria import analisar_sinais_oferta, diagnosticar_publicacao
 from .forms import (
     LinkAfiliadoForm,
@@ -22,6 +23,7 @@ from .models import (
     CanalDestino,
     ContaAfiliado,
     EstadoPublicacao,
+    ExecucaoColeta,
     LinkAfiliado,
     Observacao,
     Oferta,
@@ -46,6 +48,7 @@ from .telegram import obter_token_telegram
 admin.site.site_header = "Achadinhos · Curadoria"
 admin.site.site_title = "Painel de achadinhos"
 admin.site.index_title = "Painel de curadoria"
+admin.site.register(ExecucaoColeta, ExecucaoColetaAdmin)
 
 
 class CatalogoImportadoAdmin(admin.ModelAdmin):
@@ -329,6 +332,15 @@ class LinkAfiliadoAdmin(admin.ModelAdmin):
                     .update(ativo=False)
                 )
             super().save_model(request, obj, form, change)
+            if obj.ativo and form.cleaned_data.get("confirmar_elegibilidade"):
+                ultima = (
+                    obj.oferta.observacoes.select_for_update()
+                    .order_by("-observado_em")
+                    .first()
+                )
+                if ultima is not None and ultima.elegivel is None:
+                    ultima.elegivel = True
+                    ultima.save(update_fields=["elegivel"])
 
 
 @admin.register(BuscaSalva)
@@ -462,10 +474,10 @@ class PublicacaoAdmin(admin.ModelAdmin):
         return super().lookup_allowed(lookup, value, request)
 
     def has_delete_permission(self, request, obj=None):
-        if obj is not None and obj.estado in {
-            EstadoPublicacao.PUBLICADA,
-            EstadoPublicacao.ENVIO_INCERTO,
-        }:
+        if obj is not None and (
+            obj.estado in {EstadoPublicacao.PUBLICADA, EstadoPublicacao.ENVIO_INCERTO}
+            or obj.envio_reservado_em is not None
+        ):
             return False
         return super().has_delete_permission(request, obj)
 
@@ -488,6 +500,21 @@ class PublicacaoAdmin(admin.ModelAdmin):
     def get_fields(self, request, obj=None):
         if obj is None:
             return ("oferta", "canal", "busca_origem")
+        if obj.estado == EstadoPublicacao.ENVIO_INCERTO or obj.envio_reservado_em is not None:
+            return (
+                "oferta",
+                "canal",
+                "estado",
+                "preco_referencia",
+                "link_afiliado",
+                "envio_reservado_em",
+                "tentativa_envio_em",
+                "detalhe_incerteza",
+                "texto_mensagem",
+                "id_mensagem_externa",
+                "motivo_decisao",
+                "criada_em",
+            )
         if obj.estado in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
             return (
                 "oferta",
@@ -499,20 +526,6 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 "motivo_republicacao",
                 "busca_origem",
                 "texto_mensagem",
-                "motivo_decisao",
-                "criada_em",
-            )
-        if obj.estado == EstadoPublicacao.ENVIO_INCERTO:
-            return (
-                "oferta",
-                "canal",
-                "estado",
-                "preco_referencia",
-                "link_afiliado",
-                "tentativa_envio_em",
-                "detalhe_incerteza",
-                "texto_mensagem",
-                "id_mensagem_externa",
                 "motivo_decisao",
                 "criada_em",
             )
@@ -536,6 +549,9 @@ class PublicacaoAdmin(admin.ModelAdmin):
     def get_readonly_fields(self, request, obj=None):
         if obj is None:
             return ()
+        em_incerteza = (
+            obj.estado == EstadoPublicacao.ENVIO_INCERTO or obj.envio_reservado_em is not None
+        )
         somente_leitura = [
             "oferta",
             "canal",
@@ -544,15 +560,16 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "link_afiliado",
             "motivo_selecao",
             "motivo_republicacao",
+            "envio_reservado_em",
             "tentativa_envio_em",
             "detalhe_incerteza",
             "criada_em",
             "publicada_em",
             "encerrada_em",
         ]
-        if obj.estado != EstadoPublicacao.ENVIO_INCERTO:
+        if not em_incerteza:
             somente_leitura.append("id_mensagem_externa")
-        if obj.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
+        if em_incerteza or obj.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
             somente_leitura.extend(["busca_origem", "texto_mensagem"])
         return tuple(somente_leitura)
 
@@ -594,6 +611,10 @@ class PublicacaoAdmin(admin.ModelAdmin):
             analise = analisar_sinais_oferta(obj.oferta)
             diagnostico = diagnosticar_publicacao(obj)
             eh_telegram = obj.canal.tipo == TipoCanal.TELEGRAM
+            em_incerteza = (
+                obj.estado == EstadoPublicacao.ENVIO_INCERTO
+                or obj.envio_reservado_em is not None
+            )
             contexto.update(
                 {
                     "publicacao_obj": obj,
@@ -604,11 +625,11 @@ class PublicacaoAdmin(admin.ModelAdmin):
                         eh_telegram and obj.canal.identificador_externo and obter_token_telegram()
                     ),
                     "pode_vincular_link": self.admin_site.get_model_admin(LinkAfiliado).has_add_permission(request),
-                    "aberta_para_curadoria": obj.estado in {
-                        EstadoPublicacao.EM_REVISAO,
-                        EstadoPublicacao.APROVADA,
-                    },
-                    "em_incerteza": obj.estado == EstadoPublicacao.ENVIO_INCERTO,
+                    "aberta_para_curadoria": (
+                        not em_incerteza
+                        and obj.estado in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}
+                    ),
+                    "em_incerteza": em_incerteza,
                     "ja_publicada": obj.estado == EstadoPublicacao.PUBLICADA,
                 }
             )

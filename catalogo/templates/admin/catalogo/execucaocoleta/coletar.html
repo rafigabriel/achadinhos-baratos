@@ -1,0 +1,15 @@
+{% extends "admin/base_site.html" %}
+{% block breadcrumbs %}
+<div class="breadcrumbs"><a href="{% url 'admin:index' %}">Início</a> › <a href="{% url 'admin:catalogo_execucaocoleta_changelist' %}">Execuções de coleta</a> › Coletar categoria</div>
+{% endblock %}
+{% block content %}
+<form method="post">{% csrf_token %}
+  {{ form.as_p }}
+  <p><button type="submit" class="button default">Consultar Mercado Livre</button></p>
+</form>
+{% if resultado %}
+<h2>Resultado da simulação</h2>
+<p>{{ resultado.novas }} observações novas e {{ resultado.existentes }} já registradas. Desmarque a simulação para consultar novamente e gravar.</p>
+{% if resultado.ignorados %}<h3>Candidatos ignorados</h3><ul>{% for motivo in resultado.ignorados %}<li>{{ motivo }}</li>{% endfor %}</ul>{% endif %}
+{% endif %}
+{% endblock %}

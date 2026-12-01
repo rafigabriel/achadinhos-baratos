@@ -164,8 +164,44 @@ class Oferta(models.Model):
         return f"{self.titulo} · {self.variante} ({self.get_plataforma_display()})"
 
 
+class ExecucaoColeta(models.Model):
+    """Uma consulta ao ranking oficial do Mercado Livre Brasil, identificada pelo operador."""
+
+    class Estado(models.TextChoices):
+        PENDENTE = "pendente", "Pendente"
+        FALHA = "falha", "Falha"
+        CONCLUIDA = "concluida", "Concluída"
+
+    identificador = models.CharField("ID da coleta", max_length=80, primary_key=True)
+    categoria_id = models.CharField("categoria do ranking MLB", max_length=40)
+    limite = models.PositiveSmallIntegerField("limite de candidatos")
+    estado = models.CharField(max_length=10, choices=Estado.choices, default=Estado.PENDENTE)
+    iniciada_em = models.DateTimeField("primeira tentativa", default=timezone.now)
+    concluida_em = models.DateTimeField("concluída em", null=True, blank=True)
+    novas = models.PositiveIntegerField("observações novas", default=0)
+    existentes = models.PositiveIntegerField("observações já existentes", default=0)
+    ignorados = models.JSONField("motivos de descarte", default=list, blank=True)
+    erro = models.TextField("última falha", blank=True)
+
+    class Meta:
+        verbose_name = "execução de coleta"
+        verbose_name_plural = "execuções de coleta"
+        ordering = ["-iniciada_em"]
+
+    def __str__(self):
+        return f"{self.identificador} · {self.categoria_id} ({self.get_estado_display()})"
+
+
 class Observacao(models.Model):
     oferta = models.ForeignKey(Oferta, on_delete=models.CASCADE, related_name="observacoes")
+    coleta = models.ForeignKey(
+        ExecucaoColeta,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="observacoes",
+        verbose_name="coleta de origem",
+    )
     observado_em = models.DateTimeField("observado em")
     preco = models.DecimalField(
         "preço (R$)", max_digits=12, decimal_places=2,
@@ -501,6 +537,7 @@ class Publicacao(models.Model):
         blank=True,
         help_text="No Telegram, guarda o message_id retornado pela API para evitar duplicidade.",
     )
+    envio_reservado_em = models.DateTimeField("envio reservado em", null=True, blank=True)
     tentativa_envio_em = models.DateTimeField("última tentativa de envio", null=True, blank=True)
     detalhe_incerteza = models.CharField(
         "detalhe de tentativa incerta",
@@ -550,7 +587,7 @@ class Publicacao(models.Model):
         erros = {}
         if self.criada_em is None or not is_aware(self.criada_em):
             erros["criada_em"] = "A data de criação deve incluir o fuso horário."
-        for campo_data in ("tentativa_envio_em", "publicada_em", "encerrada_em"):
+        for campo_data in ("envio_reservado_em", "tentativa_envio_em", "publicada_em", "encerrada_em"):
             instante = getattr(self, campo_data)
             if instante is not None and not is_aware(instante):
                 erros[campo_data] = "Informe data e hora com fuso horário."

@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from django.core.exceptions import ValidationError
-from django.db import transaction
+from django.db import DatabaseError, transaction
 from django.utils import timezone
 from django.utils.timezone import is_aware
 
@@ -33,6 +33,14 @@ from .telegram import (
 
 
 PLACEHOLDER_LINK = "[vincule o link oficial de afiliado]"
+
+
+def _verificar_sem_reserva(pub: Publicacao):
+    if pub.estado == EstadoPublicacao.ENVIO_INCERTO or pub.envio_reservado_em is not None:
+        raise ValidationError(
+            "Há uma tentativa de envio com resultado incerto (pendente de conferência) para este canal. "
+            f"Confira no Telegram se a mensagem saiu antes de confirmar, liberar nova tentativa ou usar conciliar_telegram {pub.pk}."
+        )
 
 
 def _validar_instante_opcional(instante, campo):
@@ -68,16 +76,27 @@ def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titul
     amostra.full_clean(validate_unique=False, validate_constraints=False)
     anterior = oferta.observacoes.filter(observado_em=observado_em).first()
     if anterior:
-        for campo in (*metadados, "preco", "disponivel", "posicao", "elegivel"):
-            if getattr(anterior, campo) != getattr(amostra, campo):
-                raise ValidationError("Já existe uma observação diferente para a oferta neste instante.")
+        if any(getattr(anterior, campo) != getattr(amostra, campo)
+               for campo in ("preco", "disponivel", "titulo", "categoria", "url", "posicao", "elegivel")):
+            raise ValidationError("Já existe uma observação diferente para esta oferta neste instante.")
         return anterior, False
-    if not nova and not oferta.observacoes.filter(observado_em__gt=observado_em).exists():
-        for campo, valor in metadados.items():
-            setattr(oferta, campo, valor)
-        oferta.save(update_fields=list(metadados))
     amostra.save()
+    if not nova and not oferta.observacoes.filter(observado_em__gt=observado_em).exists():
+        for chave, valor in metadados.items():
+            setattr(oferta, chave, valor)
+        oferta.save(update_fields=list(metadados))
     return amostra, True
+
+
+def _confirmar_elegibilidade_pendente(oferta_travada: Oferta):
+    ultima = (
+        oferta_travada.observacoes.select_for_update()
+        .order_by("-observado_em")
+        .first()
+    )
+    if ultima is not None and ultima.elegivel is None:
+        ultima.elegivel = True
+        ultima.save(update_fields=["elegivel"])
 
 
 @transaction.atomic
@@ -93,6 +112,7 @@ def registrar_link_afiliado(
     gerado_em=None,
     ativo=True,
     substituir_ativo=False,
+    confirmar_elegibilidade=False,
 ):
     """Registra ou substitui o link oficial de uma oferta para um canal e devolve (link, criado)."""
     if not isinstance(oferta, Oferta) or not oferta.pk:
@@ -101,7 +121,11 @@ def registrar_link_afiliado(
         raise ValidationError({"conta": "Informe uma conta de afiliado válida."})
     if not isinstance(canal, CanalDestino) or not canal.pk:
         raise ValidationError({"canal": "Informe um canal de destino válido."})
-    if not isinstance(ativo, bool) or not isinstance(substituir_ativo, bool):
+    if (
+        not isinstance(ativo, bool)
+        or not isinstance(substituir_ativo, bool)
+        or not isinstance(confirmar_elegibilidade, bool)
+    ):
         raise ValidationError("Informe os indicadores booleanos como valores lógicos.")
 
     instante = _validar_instante_opcional(gerado_em, "gerado_em")
@@ -132,6 +156,8 @@ def registrar_link_afiliado(
                 and atual.origem == candidato.origem
             )
             if mesmo_link:
+                if confirmar_elegibilidade:
+                    _confirmar_elegibilidade_pendente(oferta_travada)
                 return atual, False
             if not substituir_ativo:
                 raise ValidationError(
@@ -141,6 +167,8 @@ def registrar_link_afiliado(
             atual.save(update_fields=["ativo"])
 
     candidato.save()
+    if confirmar_elegibilidade and ativo:
+        _confirmar_elegibilidade_pendente(oferta_travada)
     return candidato, True
 
 
@@ -223,6 +251,7 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao) -> Publicacao:
         .select_related("oferta", "canal")
         .get(pk=publicacao.pk)
     )
+    _verificar_sem_reserva(pub)
     if pub.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
         raise ValidationError("Só é possível regerar a mensagem de ofertas em revisão ou aprovadas.")
 
@@ -249,12 +278,32 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao) -> Publicacao:
 
 def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, agora=None):
     """Retorna (diagnostico, devolvida_mensagem). Não abre transação própria."""
+    _verificar_sem_reserva(pub)
+    if pub.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
+        raise ValidationError("A publicação não está aberta para curadoria.")
     diag = diagnosticar_publicacao(pub, agora=agora)
     if diag.link_ativo is not None and pub.link_afiliado_id != diag.link_ativo.pk:
         antigo_url = pub.link_afiliado.url_afiliado if pub.link_afiliado_id else PLACEHOLDER_LINK
         pub.link_afiliado = diag.link_ativo
         if pub.texto_mensagem and antigo_url in pub.texto_mensagem:
             pub.texto_mensagem = pub.texto_mensagem.replace(antigo_url, diag.link_ativo.url_afiliado)
+
+    if (
+        not diag.deve_voltar_revisao
+        and diag.ultima_observacao is not None
+        and diag.ultima_observacao.preco < pub.preco_referencia
+        and pub.estado == EstadoPublicacao.EM_REVISAO
+    ):
+        analise_queda = analisar_sinais_oferta(pub.oferta)
+        pub.preco_referencia = diag.ultima_observacao.preco
+        pub.motivo_selecao = analise_queda.motivo_selecao
+        if texto_mensagem is None:
+            pub.texto_mensagem = montar_mensagem_oferta(
+                pub.oferta,
+                pub.link_afiliado,
+                analise=analise_queda,
+                placeholder_link=PLACEHOLDER_LINK,
+            )
 
     if texto_mensagem is not None:
         pub.texto_mensagem = texto_mensagem
@@ -342,6 +391,7 @@ def publicar_manualmente(
             pub.estado = EstadoPublicacao.PUBLICADA
             pub.publicada_em = instante
             pub.tentativa_envio_em = instante
+            pub.envio_reservado_em = None
             pub.detalhe_incerteza = ""
             pub.motivo_republicacao = diag.motivo_republicacao
             if id_mensagem_externa and id_mensagem_externa.strip():
@@ -360,27 +410,24 @@ def publicar_no_telegram(
     cliente_http=None,
     agora=None,
 ) -> tuple[Publicacao, bool]:
-    """Revalida e publica no Telegram; sinaliza ENVIO_INCERTO se a confirmação de rede se perder."""
+    """Reserva duravelmente antes do HTTP e sinaliza ENVIO_INCERTO se a confirmação se perder."""
     instante = _validar_instante_opcional(agora, "publicada_em")
     motivo_devolucao = ""
-    with transaction.atomic():
+    with transaction.atomic(durable=True):
         pub = (
             Publicacao.objects.select_for_update()
             .select_related("oferta", "canal", "busca_origem", "link_afiliado")
             .get(pk=publicacao.pk)
         )
-        if pub.estado == EstadoPublicacao.PUBLICADA or pub.id_mensagem_externa:
-            if pub.estado != EstadoPublicacao.PUBLICADA:
+        if pub.estado in {EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA} or pub.id_mensagem_externa:
+            if pub.estado not in {EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA}:
                 pub.estado = EstadoPublicacao.PUBLICADA
                 pub.publicada_em = pub.publicada_em or instante
+                pub.envio_reservado_em = None
                 pub.detalhe_incerteza = ""
-                pub.save(update_fields=["estado", "publicada_em", "detalhe_incerteza"])
+                pub.save(update_fields=["estado", "publicada_em", "envio_reservado_em", "detalhe_incerteza"])
             return pub, False
-        if pub.estado == EstadoPublicacao.ENVIO_INCERTO:
-            raise ValidationError(
-                "Há uma tentativa de envio com resultado incerto para este canal. "
-                "Confira no Telegram se a mensagem saiu antes de confirmar o envio ou liberar nova tentativa."
-            )
+        _verificar_sem_reserva(pub)
         if pub.canal.tipo != TipoCanal.TELEGRAM:
             raise ValidationError(
                 "Este canal não é do tipo Telegram. Use a confirmação de publicação manual."
@@ -398,8 +445,12 @@ def publicar_no_telegram(
                 raise ValidationError(
                     "Preencha o endereço ou ID do canal (@seu_canal) no cadastro do canal de destino."
                 )
-            pub.estado = EstadoPublicacao.APROVADA
+            pub.estado = EstadoPublicacao.ENVIO_INCERTO
+            pub.envio_reservado_em = instante
             pub.tentativa_envio_em = instante
+            pub.detalhe_incerteza = (
+                "Envio reservado e em andamento; se houve interrupção, confira o canal antes de conciliar."
+            )
             pub.motivo_republicacao = diag.motivo_republicacao
             pub.full_clean()
             pub.save()
@@ -414,41 +465,60 @@ def publicar_no_telegram(
         message_id = enviar_mensagem_telegram(
             chat_id=chat_id,
             texto=texto_envio,
-            token=token,
+            token=chave,
             cliente_http=cliente_http,
         )
     except ErroTelegramIncerto as exc:
         detalhe = str(exc)[:500]
-        with transaction.atomic():
-            pub_incerta = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
-            pub_incerta.estado = EstadoPublicacao.ENVIO_INCERTO
-            pub_incerta.tentativa_envio_em = instante
-            pub_incerta.detalhe_incerteza = detalhe
-            pub_incerta.save(
-                update_fields=["estado", "tentativa_envio_em", "detalhe_incerteza"]
-            )
+        try:
+            with transaction.atomic():
+                pub_incerta = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
+                if pub_incerta.envio_reservado_em == instante:
+                    pub_incerta.estado = EstadoPublicacao.ENVIO_INCERTO
+                    pub_incerta.detalhe_incerteza = detalhe
+                    pub_incerta.save(update_fields=["estado", "detalhe_incerteza"])
+        except DatabaseError:
+            pass
         raise ValidationError(
             f"{detalhe} A publicação ficou retida como envio incerto para impedir duplicidade no canal."
         ) from None
     except ErroTelegram as exc:
+        with transaction.atomic():
+            pub_recusada = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
+            if pub_recusada.envio_reservado_em == instante and not pub_recusada.id_mensagem_externa:
+                pub_recusada.estado = EstadoPublicacao.APROVADA
+                pub_recusada.envio_reservado_em = None
+                pub_recusada.detalhe_incerteza = ""
+                pub_recusada.save(update_fields=["estado", "envio_reservado_em", "detalhe_incerteza"])
         raise ValidationError(str(exc)) from None
 
-    with transaction.atomic():
-        pub_final = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
-        pub_final.id_mensagem_externa = message_id
-        pub_final.estado = EstadoPublicacao.PUBLICADA
-        pub_final.publicada_em = instante
-        pub_final.detalhe_incerteza = ""
-        pub_final.motivo_republicacao = motivo_repub
-        pub_final.save(
-            update_fields=[
-                "id_mensagem_externa",
-                "estado",
-                "publicada_em",
-                "detalhe_incerteza",
-                "motivo_republicacao",
-            ]
-        )
+    try:
+        with transaction.atomic():
+            pub_final = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
+            if pub_final.envio_reservado_em != instante:
+                raise ValidationError(
+                    f"A reserva mudou durante o envio. Confira a mensagem {message_id} no canal antes de conciliar."
+                )
+            pub_final.id_mensagem_externa = str(message_id)
+            pub_final.estado = EstadoPublicacao.PUBLICADA
+            pub_final.publicada_em = instante
+            pub_final.envio_reservado_em = None
+            pub_final.detalhe_incerteza = ""
+            pub_final.motivo_republicacao = motivo_repub
+            pub_final.save(
+                update_fields=[
+                    "id_mensagem_externa",
+                    "estado",
+                    "publicada_em",
+                    "envio_reservado_em",
+                    "detalhe_incerteza",
+                    "motivo_republicacao",
+                ]
+            )
+    except DatabaseError:
+        raise ValidationError(
+            f"Confirmação local falhou após o envio. Confira a mensagem {message_id} no canal e concilie a publicação."
+        ) from None
     return pub_final, True
 
 
@@ -466,11 +536,12 @@ def confirmar_envio_incerto(
         .select_related("oferta", "canal", "link_afiliado")
         .get(pk=publicacao.pk)
     )
-    if pub.estado != EstadoPublicacao.ENVIO_INCERTO:
+    if pub.estado != EstadoPublicacao.ENVIO_INCERTO and pub.envio_reservado_em is None:
         raise ValidationError("Apenas publicações com envio incerto podem usar esta confirmação.")
 
     pub.estado = EstadoPublicacao.PUBLICADA
-    pub.publicada_em = pub.tentativa_envio_em or instante
+    pub.publicada_em = pub.envio_reservado_em or pub.tentativa_envio_em or instante
+    pub.envio_reservado_em = None
     pub.detalhe_incerteza = ""
     if id_mensagem_externa and id_mensagem_externa.strip():
         pub.id_mensagem_externa = id_mensagem_externa.strip()
@@ -489,16 +560,17 @@ def liberar_reenvio_apos_incerteza(publicacao: Publicacao, *, agora=None) -> Pub
             .select_related("oferta", "canal", "busca_origem", "link_afiliado")
             .get(pk=publicacao.pk)
         )
-        if pub.estado != EstadoPublicacao.ENVIO_INCERTO:
+        if pub.estado != EstadoPublicacao.ENVIO_INCERTO and pub.envio_reservado_em is None:
             raise ValidationError("Apenas publicações com envio incerto podem ser liberadas por esta ação.")
 
         pub.estado = EstadoPublicacao.APROVADA
+        pub.envio_reservado_em = None
         pub.detalhe_incerteza = ""
         diag, motivo_devolucao = _sincronizar_e_validar_prontidao(pub, agora=instante)
         if not motivo_devolucao:
             if diag.bloqueios:
                 pub.estado = EstadoPublicacao.EM_REVISAO
-                pub.save(update_fields=["estado", "detalhe_incerteza"])
+                pub.save(update_fields=["estado", "envio_reservado_em", "detalhe_incerteza"])
             else:
                 pub.motivo_republicacao = diag.motivo_republicacao
                 pub.full_clean()
@@ -509,16 +581,60 @@ def liberar_reenvio_apos_incerteza(publicacao: Publicacao, *, agora=None) -> Pub
 
 
 @transaction.atomic
+def conciliar_envio_telegram(
+    publicacao_id: int,
+    *,
+    mensagem_id: int | None = None,
+    confirmar_ausencia: bool = False,
+    agora=None,
+) -> Publicacao:
+    """Registra a conferência humana via CLI de um envio incerto/reservado, sem acessar o Telegram."""
+    instante = _validar_instante_opcional(agora, "envio_reservado_em")
+    pub = Publicacao.objects.select_for_update().get(pk=publicacao_id)
+    referencia = pub.envio_reservado_em or (
+        pub.tentativa_envio_em if pub.estado == EstadoPublicacao.ENVIO_INCERTO else None
+    )
+    if referencia is None and pub.estado != EstadoPublicacao.ENVIO_INCERTO:
+        raise ValidationError("Esta publicação não tem envio reservado ou incerto.")
+    if referencia is not None and instante < referencia + timedelta(minutes=2):
+        raise ValidationError("Aguarde pelo menos dois minutos e confirme que a tentativa de envio terminou.")
+    if confirmar_ausencia == (mensagem_id is not None):
+        raise ValidationError("Informe o ID da mensagem ou confirme expressamente a ausência.")
+    if confirmar_ausencia:
+        pub.envio_reservado_em = None
+        pub.detalhe_incerteza = ""
+        pub.estado = EstadoPublicacao.EM_REVISAO
+        pub.save(update_fields=["envio_reservado_em", "detalhe_incerteza", "estado"])
+    else:
+        if type(mensagem_id) is not int or mensagem_id < 1:
+            raise ValidationError("Informe o ID numérico positivo da mensagem no canal.")
+        if Publicacao.objects.filter(canal_id=pub.canal_id, id_mensagem_externa=str(mensagem_id)).exists():
+            raise ValidationError("Este ID de mensagem já consta em outra publicação do canal.")
+        pub.id_mensagem_externa = str(mensagem_id)
+        pub.publicada_em = referencia or instante
+        pub.envio_reservado_em = None
+        pub.detalhe_incerteza = ""
+        pub.estado = EstadoPublicacao.PUBLICADA
+        pub.save(
+            update_fields=[
+                "id_mensagem_externa",
+                "publicada_em",
+                "envio_reservado_em",
+                "detalhe_incerteza",
+                "estado",
+            ]
+        )
+    return pub
+
+
+@transaction.atomic
 def descartar_publicacao(publicacao: Publicacao, *, motivo: str = "", agora=None) -> Publicacao:
     instante = _validar_instante_opcional(agora, "encerrada_em")
     pub = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
-    if pub.estado == EstadoPublicacao.PUBLICADA:
+    _verificar_sem_reserva(pub)
+    if pub.estado == EstadoPublicacao.PUBLICADA or pub.publicada_em:
         raise ValidationError(
             "Oferta já publicada não pode ser descartada; marque-a como expirada/encerrada."
-        )
-    if pub.estado == EstadoPublicacao.ENVIO_INCERTO:
-        raise ValidationError(
-            "Confira antes no canal se o envio incerto saiu (confirmando ou liberando reenvio) antes de descartar."
         )
     pub.estado = EstadoPublicacao.DESCARTADA
     pub.encerrada_em = instante
@@ -546,6 +662,9 @@ def encerrar_publicacao(
             .select_related("canal")
             .get(pk=publicacao.pk)
         )
+        _verificar_sem_reserva(pub)
+        if pub.publicada_em is None:
+            raise ValidationError("Somente publicações já enviadas podem ser encerradas.")
         texto_atualizado = pub.texto_mensagem
         if texto_atualizado and not texto_atualizado.startswith(prefixo):
             texto_atualizado = f"{prefixo}\n{texto_atualizado}"

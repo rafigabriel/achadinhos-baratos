@@ -1,0 +1,5 @@
+{% extends "admin/change_form.html" %}
+{% block after_field_sets %}
+  {{ block.super }}
+  {% if url_criar_busca %}<p><a href="{{ url_criar_busca }}">Criar busca nesta categoria até R$ 100</a></p>{% endif %}
+{% endblock %}

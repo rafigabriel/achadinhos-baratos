@@ -2,14 +2,16 @@
 
 Com o banco migrado, o usuário administrativo criado e o servidor em execução conforme o [guia de instalação](../README.md), abra **http://127.0.0.1:8000/admin/** e entre com seu usuário e senha. Para experimentar o fluxo com dados preenchidos em lote, siga também a [importação de ofertas](importacao.md).
 
-## Conferir ou lançar uma oferta (entrada assistida)
+## Coletar categoria no Mercado Livre ou usar entrada assistida
 
-1. Na seção **Catálogo de achadinhos**, abra **Ofertas**. Pesquise por parte do título, ID do anúncio, vendedor ou variante. Use a lateral para restringir a plataforma ou categoria.
-2. Confira o preço e a disponibilidade da última observação. Use **Ver observações** na linha da oferta para abrir o histórico da variante, da coleta mais recente para a mais antiga.
-3. Para cadastrar um anúncio conferido manualmente no navegador sem montar JSON, clique em **Registrar observação** no canto superior direito de **Ofertas**. Para atualizar o preço ou o ranking de uma variante já existente, clique em **Nova observação** na linha da oferta — os dados da variante já vêm preenchidos.
-4. Ao salvar pela entrada assistida, você pode clicar em **Salvar e vincular link de afiliado** para ir direto ao formulário de link oficial da oferta.
+1. **Coleta oficial por categoria (Mercado Livre):** quando o token da sua aplicação estiver definido em `ACHADINHOS_ML_ACCESS_TOKEN`, abra **Execuções de coleta** e clique em **Coletar categoria** (ou use no terminal `python manage.py coletar_mercado_livre --categoria MLB1574 --coleta-id coleta-01 --simular`).
+   - Deixe **Simular sem gravar** marcado na primeira consulta para inspecionar quantas variantes novas entrariam e eventuais candidatos ignorados.
+   - Desmarque a simulação para persistir a execução. Na tela da coleta concluída, use o atalho **Criar busca nesta categoria até R$ 100** para abrir uma busca salva pré-preenchida.
+2. **Conferência e entrada assistida:** na seção **Ofertas**, pesquise por título, ID do anúncio, vendedor ou variante e use **Ver observações** para abrir o histórico da variante.
+   - Para cadastrar manualmente um anúncio visto no navegador sem montar JSON, clique em **Registrar observação** no topo de **Ofertas** (ou **Nova observação** na linha de uma variante já cadastrada).
+   - Ao salvar pela entrada assistida, você pode clicar em **Salvar e vincular link de afiliado** para seguir direto ao cadastro do link oficial.
 
-A edição direta de linhas antigas continua bloqueada no painel: tanto o importador JSON quanto a entrada assistida gravam pelo mesmo serviço transacional para preservar o histórico.
+A edição direta de observações passadas permanece bloqueada no painel: importação JSON, coleta MLB e entrada assistida passam pelo mesmo serviço transacional para preservar o histórico.
 
 ## Configurar contas de afiliado e canais de destino
 
@@ -22,7 +24,8 @@ A edição direta de linhas antigas continua bloqueada no painel: tanto o import
 1. Na linha da oferta (em **Ofertas** ou na prévia de **Buscas salvas**), clique em **Vincular link**.
 2. O topo do formulário exibe a **URL original do produto** para você abrir ou copiar na Central de Afiliados do Mercado Livre ou no portal da Shopee.
 3. Gere o link oficial na sua conta (informando etiqueta no Mercado Livre ou `Sub_id` na Shopee), cole o resultado em **Link oficial de afiliado** e registre a etiqueta usada.
-4. O sistema valida se o link pertence a um domínio oficial de afiliado da mesma loja, impede colar por engano a URL crua do anúncio ou reaproveitar o link de outro anúncio, e mantém um único link ativo por combinação de **oferta + canal**. Para trocar o link ativo de um canal, marque **Substituir link ativo anterior deste canal**.
+4. Se a última observação da oferta veio de coleta automática com elegibilidade em aberto (`elegivel` desconhecido), marque **Confirmar elegibilidade para comissão na última observação** após validar que o portal gerou o link comissionado.
+5. O sistema valida se o link pertence a um domínio oficial de afiliado da mesma loja, impede colar por engano a URL crua do anúncio ou reaproveitar o link de outro anúncio, e mantém um único link ativo por combinação de **oferta + canal**. Para trocar o link ativo de um canal, marque **Substituir link ativo anterior deste canal**.
 
 ## Criar e usar uma busca salva
 
@@ -34,19 +37,20 @@ A edição direta de linhas antigas continua bloqueada no painel: tanto o import
 
 1. Abra **Publicações** (ou clique em **Enviar à curadoria** a partir da prévia da busca salva).
 2. No quadro **Diagnóstico da curadoria**, o painel informa:
-   - horário, validade (padrão de **6 horas** em `ACHADINHOS_VALIDADE_OBSERVACAO_HORAS`), estoque e elegibilidade confirmada na última coleta — com atalho **Registrar nova conferência de preço** caso a última observação tenha vencido;
+   - horário, validade (padrão de **6 horas** em `ACHADINHOS_VALIDADE_OBSERVACAO_HORAS`, ou em minutos via `ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS`), estoque e elegibilidade confirmada na última coleta — com atalho **Registrar nova conferência de preço** caso a última observação tenha vencido;
    - quantidade de dias distintos observados nos últimos 30 dias e a **mediana diária** (só anuncia queda histórica no texto quando houver pelo menos **7 dias distintos** observados);
-   - eventuais pendências que travam o envio (preço antigo, falta de link oficial ativo para o canal, elegibilidade não confirmada, variante sem estoque ou **quarentena de 72 horas** sem nova queda mínima de 10% — contando inclusive publicações anteriores já marcadas como expiradas).
+   - eventuais pendências que travam o envio (observação vencida ou com data futura, falta de link oficial ativo para o canal, elegibilidade não confirmada, variante sem estoque ou **quarentena de 72 horas** sem nova queda mínima de 10% — contando inclusive publicações anteriores já marcadas como expiradas).
 3. Revise ou ajuste **Mensagem preparada**. O sistema exige que o texto mantenha a identificação de `Publicidade` e o link oficial vinculado ao canal. Use **Regerar mensagem padrão** se tiver atualizado o preço ou o link da oferta.
-4. Clique em **Aprovar publicação**. Se uma nova coleta registrar alta de preço, desenquadrar a oferta na busca de origem ou se a validade de 6 horas da conferência vencer antes do envio, o sistema atualiza a prévia e devolve automaticamente o item para **Em revisão**.
+4. Clique em **Aprovar publicação**. Se uma nova coleta registrar mudança de preço (alta ou queda), desenquadrar a oferta na busca de origem ou se a validade da conferência vencer antes do envio, o sistema atualiza a prévia e devolve automaticamente o item para **Em revisão**.
 5. Para publicar:
    - **WhatsApp ou compartilhamento assistido:** clique em **Copiar mensagem**, envie pelo aplicativo e clique em **Confirmar publicação manual / WhatsApp** para registrar o horário e ativar a janela de 72h.
-   - **Telegram automático:** com o `@seu_canal` preenchido no canal de destino e o token definido em `ACHADINHOS_TELEGRAM_TOKEN`, clique em **Publicar no Telegram**. O `message_id` retornado fica salvo na publicação para impedir envio duplicado.
-   - **Recuperação de envio incerto:** se a rede cair ou ocorrer *timeout* após disparar ao Telegram, a publicação passa para **Envio incerto (conferir no canal)** e bloqueia reenvios automáticos. Confira o canal: se a mensagem apareceu, informe opcionalmente o `message_id` e clique em **Confirmar que saiu no canal**; se não apareceu, clique em **Não saiu no canal (liberar reenvio)**.
+   - **Telegram automático:** com o `@seu_canal` preenchido no canal de destino e o token definido em `ACHADINHOS_TELEGRAM_TOKEN`, clique em **Publicar no Telegram**. O sistema grava uma reserva durável antes da chamada HTTP e salva o `message_id` confirmado para impedir envio duplicado.
+   - **Recuperação de envio incerto:** se o processo for interrompido, a rede cair ou ocorrer *timeout* durante o disparo ao Telegram, a publicação fica retida em **Envio incerto (conferir no canal)**. Confira visualmente o canal: pelo painel, use **Confirmar que saiu no canal** (informando opcionalmente o `message_id`) ou **Não saiu no canal (liberar reenvio)**; pelo terminal, após aguardar ao menos 2 minutos, você também pode usar `python manage.py conciliar_telegram <id> --mensagem-id <msg_id>` ou `--confirmar-ausencia`.
 6. Quando uma promoção publicada acabar, abra a publicação e use **Marcar como expirada** (ou **Encerrar e atualizar no Telegram**, que edita a mensagem publicada acrescentando `[OFERTA ENCERRADA]`). Para recusar uma oferta ainda em análise, registre o motivo e clique em **Descartar oferta**.
 
 ## Acesso de outra pessoa da equipe
 
 - **Consultar catálogo e prévia:** conceda visualização de **oferta**, **observação** e **busca salva**.
 - **Registrar observações pelo painel:** conceda também a permissão **Pode registrar observação assistida no painel** (em Oferta).
-- **Curadoria e publicação:** conceda permissões de visualizar, adicionar e alterar **publicação** (a exclusão de ofertas já publicadas ou em envio incerto é bloqueada para preservar o histórico de auditoria e a janela de 72h).
+- **Disparar coleta oficial no Mercado Livre:** conceda visualização e adição em **execução de coleta**.
+- **Curadoria e publicação:** conceda permissões de visualizar, adicionar e alterar **publicação** (a exclusão de ofertas já publicadas ou em envio incerto/reservado é bloqueada para preservar o histórico de auditoria e a janela de 72h).

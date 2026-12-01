@@ -165,8 +165,19 @@ def montar_mensagem_oferta(
     return "\n".join(linhas)
 
 
+def obter_minutos_validade_observacao() -> int:
+    minutos = getattr(settings, "ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS", None)
+    if minutos is not None:
+        return max(1, int(minutos))
+    horas = max(
+        1,
+        int(getattr(settings, "ACHADINHOS_VALIDADE_OBSERVACAO_HORAS", JANELA_VALIDADE_OBSERVACAO_HORAS)),
+    )
+    return horas * 60
+
+
 def obter_horas_validade_observacao() -> int:
-    return max(1, int(getattr(settings, "ACHADINHOS_VALIDADE_OBSERVACAO_HORAS", JANELA_VALIDADE_OBSERVACAO_HORAS)))
+    return max(1, obter_minutos_validade_observacao() // 60)
 
 
 def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> DiagnosticoPublicacao:
@@ -180,7 +191,7 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
 
     if publicacao.estado in {EstadoPublicacao.DESCARTADA, EstadoPublicacao.EXPIRADA}:
         bloqueios.append(f"A publicação já está {publicacao.get_estado_display().lower()}.")
-    elif publicacao.estado == EstadoPublicacao.ENVIO_INCERTO:
+    elif publicacao.estado == EstadoPublicacao.ENVIO_INCERTO or publicacao.envio_reservado_em is not None:
         bloqueios.append(
             "Há uma tentativa de envio com resultado incerto neste canal. Confira se a mensagem saiu antes de confirmar ou liberar nova tentativa."
         )
@@ -190,13 +201,20 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
     if not canal.aceita_plataforma(oferta.plataforma):
         bloqueios.append("O canal de destino não está habilitado para a plataforma desta oferta.")
 
-    horas_validade = obter_horas_validade_observacao()
-    limite_validade = instante - timedelta(hours=horas_validade)
+    minutos_validade = obter_minutos_validade_observacao()
+    rotulo_validade = (
+        f"{minutos_validade // 60}h"
+        if minutos_validade % 60 == 0
+        else f"{minutos_validade} minutos"
+    )
+    limite_validade = instante - timedelta(minutes=minutos_validade)
 
     ultima = oferta.observacoes.order_by("-observado_em").first()
     if ultima is None:
         bloqueios.append("A oferta não possui observações registradas.")
     else:
+        if ultima.observado_em > instante:
+            bloqueios.append("A última observação possui data futura. Confira a data e o fuso na fonte.")
         if not ultima.disponivel:
             bloqueios.append("A variante está indisponível na última observação.")
         if ultima.elegivel is not True:
@@ -210,6 +228,15 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
                 f"para R$ {formatar_reais(ultima.preco)} na coleta mais recente."
             )
         elif (
+            ultima.preco < publicacao.preco_referencia
+            and publicacao.estado == EstadoPublicacao.APROVADA
+        ):
+            deve_voltar = True
+            motivo_retorno = (
+                f"O preço caiu de R$ {formatar_reais(publicacao.preco_referencia)} "
+                f"para R$ {formatar_reais(ultima.preco)} na coleta mais recente."
+            )
+        elif (
             publicacao.busca_origem_id
             and not publicacao.busca_origem.resultados().filter(pk=oferta.pk).exists()
         ):
@@ -220,9 +247,9 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
         elif ultima.observado_em < limite_validade:
             coleta_local = timezone.localtime(ultima.observado_em)
             aviso_idade = (
-                f"A última conferência desta oferta venceu "
-                f"(observada em {coleta_local:%d/%m/%Y} às {coleta_local:%H}h{coleta_local:%M}, "
-                f"validade máxima de {horas_validade}h)."
+                f"Observação vencida: a última conferência desta oferta foi em "
+                f"{coleta_local:%d/%m/%Y} às {coleta_local:%H}h{coleta_local:%M} "
+                f"(validade máxima de {rotulo_validade})."
             )
             if publicacao.estado == EstadoPublicacao.APROVADA:
                 deve_voltar = True

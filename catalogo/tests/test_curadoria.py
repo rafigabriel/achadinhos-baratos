@@ -7,6 +7,8 @@ from urllib.error import HTTPError, URLError
 from django.core.exceptions import ValidationError
 from django.test import TestCase
 
+from django.core.management import call_command
+
 from catalogo.curadoria import calcular_historico_30_dias
 from catalogo.models import (
     BuscaSalva,
@@ -18,6 +20,7 @@ from catalogo.models import (
 )
 from catalogo.servicos import (
     aprovar_publicacao,
+    conciliar_envio_telegram,
     confirmar_envio_incerto,
     descartar_publicacao,
     encerrar_publicacao,
@@ -460,3 +463,107 @@ class CuradoriaPublicacaoTests(TestCase):
         )
         self.assertTrue(criada)
         self.assertNotEqual(nova_fila.pk, descartada.pk)
+
+    def test_reserva_duravel_persiste_antes_do_http_e_concilia_apos_dois_minutos(self):
+        obs = self.registrar_balanca()
+        registrar_link_afiliado(
+            oferta=obs.oferta,
+            conta=self.conta_sh,
+            canal=self.canal_tg,
+            url_afiliado="https://s.shopee.com.br/reserva1",
+            gerado_em=self.base_em,
+        )
+        pub, _ = enfileirar_para_curadoria(
+            oferta=obs.oferta, canal=self.canal_tg, criada_em=self.base_em
+        )
+        instante_envio = self.base_em + timedelta(minutes=5)
+
+        # Simula queda abrupta do processo durante o envio HTTP (fora de ErroTelegram).
+        class QuedaAbrupta(RuntimeError):
+            pass
+
+        def cliente_interrompido(req, timeout=10):
+            # Confere que no exato instante da chamada HTTP a reserva já está gravada no banco.
+            no_banco = type(pub).objects.get(pk=pub.pk)
+            self.assertEqual(no_banco.estado, EstadoPublicacao.ENVIO_INCERTO)
+            self.assertEqual(no_banco.envio_reservado_em, instante_envio)
+            raise QuedaAbrupta("Processo interrompido durante chamada externa")
+
+        with self.assertRaises(QuedaAbrupta):
+            publicar_no_telegram(
+                pub, token="123:SEG", cliente_http=cliente_interrompido, agora=instante_envio
+            )
+
+        # Após reiniciar, qualquer tentativa de reenvio automático fica retida.
+        pub.refresh_from_db()
+        self.assertEqual(pub.estado, EstadoPublicacao.ENVIO_INCERTO)
+        self.assertEqual(pub.envio_reservado_em, instante_envio)
+
+        chamadas = []
+
+        def cliente_ok(req, timeout=10):
+            chamadas.append(req.full_url)
+            return _RespostaHttpFalsa({"ok": True, "result": {"message_id": 9100}})
+
+        with self.assertRaisesRegex(ValidationError, "pendente de conferência"):
+            publicar_no_telegram(pub, token="123:SEG", cliente_http=cliente_ok, agora=instante_envio)
+        self.assertEqual(chamadas, [])
+
+        # Conciliação CLI exige aguardar pelo menos 2 minutos antes de liberar ausência.
+        with self.assertRaisesRegex(ValidationError, "dois minutos"):
+            conciliar_envio_telegram(pub.pk, confirmar_ausencia=True, agora=instante_envio)
+
+        conciliada = conciliar_envio_telegram(
+            pub.pk, confirmar_ausencia=True, agora=instante_envio + timedelta(minutes=3)
+        )
+        self.assertEqual(conciliada.estado, EstadoPublicacao.EM_REVISAO)
+        self.assertIsNone(conciliada.envio_reservado_em)
+
+        # Se na tentativa seguinte ficar retida mas a mensagem tiver saído, o comando grava o ID.
+        with self.assertRaises(QuedaAbrupta):
+            publicar_no_telegram(
+                conciliada,
+                token="123:SEG",
+                cliente_http=cliente_interrompido,
+                agora=instante_envio,
+            )
+        saida_cli = io.StringIO()
+        call_command("conciliar_telegram", str(pub.pk), "--mensagem-id", "9101", stdout=saida_cli)
+        pub.refresh_from_db()
+        self.assertEqual(pub.estado, EstadoPublicacao.PUBLICADA)
+        self.assertEqual(pub.id_mensagem_externa, "9101")
+        self.assertIsNone(pub.envio_reservado_em)
+
+    def test_validade_em_minutos_data_futura_e_queda_de_preco_apos_aprovar(self):
+        obs = self.registrar_balanca(preco="80.00")
+        registrar_link_afiliado(
+            oferta=obs.oferta,
+            conta=self.conta_sh,
+            canal=self.canal_wa,
+            url_afiliado="https://s.shopee.com.br/minutos1",
+            gerado_em=self.base_em,
+        )
+        pub, _ = enfileirar_para_curadoria(
+            oferta=obs.oferta, canal=self.canal_wa, criada_em=self.base_em
+        )
+        with self.settings(ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS=10):
+            with self.assertRaisesRegex(ValidationError, "data futura"):
+                aprovar_publicacao(pub, agora=self.base_em - timedelta(seconds=1))
+
+            vencida_em = self.base_em + timedelta(minutes=10, seconds=1)
+            with self.assertRaisesRegex(ValidationError, "Observação vencida"):
+                aprovar_publicacao(pub, agora=vencida_em)
+
+            aprovada = aprovar_publicacao(pub, agora=self.base_em + timedelta(minutes=5))
+            self.assertEqual(aprovada.estado, EstadoPublicacao.APROVADA)
+
+            # Se o preço cair após aprovar, devolve para revisão já com o preço novo atualizado.
+            instante_queda = self.base_em + timedelta(minutes=6)
+            self.registrar_balanca(observado_em=instante_queda, preco="69.90")
+            with self.assertRaisesRegex(ValidationError, "preço caiu"):
+                publicar_manualmente(aprovada, agora=instante_queda + timedelta(minutes=1))
+            aprovada.refresh_from_db()
+            self.assertEqual(aprovada.estado, EstadoPublicacao.EM_REVISAO)
+            self.assertEqual(aprovada.preco_referencia, Decimal("69.90"))
+            self.assertIn("69,90", aprovada.texto_mensagem)
+

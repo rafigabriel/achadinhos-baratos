@@ -132,6 +132,12 @@ class LinkAfiliadoForm(forms.ModelForm):
         initial=False,
         help_text="Se marcado, desativa o link ativo anterior desta oferta no mesmo canal.",
     )
+    confirmar_elegibilidade = forms.BooleanField(
+        label="Confirmar elegibilidade para comissão na última observação",
+        required=False,
+        initial=False,
+        help_text="Use após validar no portal oficial que o anúncio gerou link comissionado (atualiza apenas quando a elegibilidade estava em aberto).",
+    )
 
     class Meta:
         model = LinkAfiliado
@@ -146,6 +152,7 @@ class LinkAfiliadoForm(forms.ModelForm):
             "gerado_em",
             "ativo",
             "substituir_ativo",
+            "confirmar_elegibilidade",
         )
         widgets = {
             "url_afiliado": forms.URLInput(attrs={"size": 80}),

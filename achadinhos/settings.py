@@ -61,6 +61,22 @@ USE_I18N = True
 USE_TZ = True
 STATIC_URL = "static/"
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
-ACHADINHOS_VALIDADE_OBSERVACAO_HORAS = max(
-    1, int(os.environ.get("ACHADINHOS_VALIDADE_OBSERVACAO_HORAS", "6"))
-)
+from django.core.exceptions import ImproperlyConfigured
+
+try:
+    ACHADINHOS_VALIDADE_OBSERVACAO_HORAS = int(
+        os.environ.get("ACHADINHOS_VALIDADE_OBSERVACAO_HORAS", "6")
+    )
+    if ACHADINHOS_VALIDADE_OBSERVACAO_HORAS < 1:
+        raise ValueError
+    _validade_minutos_env = os.environ.get("ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS")
+    ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS = (
+        int(_validade_minutos_env) if _validade_minutos_env is not None else None
+    )
+    if ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS is not None and ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS < 1:
+        raise ValueError
+except ValueError:
+    raise ImproperlyConfigured(
+        "ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS / HORAS deve ser um inteiro positivo."
+    ) from None
+

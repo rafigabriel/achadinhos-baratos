@@ -70,15 +70,21 @@ Para voltar ao banco padrão, remova a variável da sessão com `Remove-Item Env
 
 A suíte usa um banco de teste separado e cobre ingestão, filtros, afiliados, curadoria, quarentena de 72h, Telegram simulado, permissões do painel e reversão de lotes. Se o painel indicar tabela ausente, confira qual banco está selecionado e rode `migrate`. Se a porta estiver ocupada, use `runserver 127.0.0.1:8001` e abra o endereço com essa porta.
 
-## Ambiente, Telegram e manutenção
+## Ambiente, APIs e manutenção
 
-Esta configuração é para uma estação local, com Django em modo de desenvolvimento e horário de exibição de São Paulo. A chave de sessão é aleatória por processo. Após reiniciar o servidor, pode ser necessário fazer login novamente. Para manter sessões entre reinícios, forneça uma chave aleatória privada e estável na variável `ACHADINHOS_SECRET_KEY`. A validade padrão de uma conferência de preço antes do envio é de 6 horas (`ACHADINHOS_VALIDADE_OBSERVACAO_HORAS`).
+Esta configuração é para uma estação local, com Django em modo de desenvolvimento e horário de exibição de São Paulo. A chave de sessão é aleatória por processo. Após reiniciar o servidor, pode ser necessário fazer login novamente. Para manter sessões entre reinícios, forneça uma chave aleatória privada e estável na variável `ACHADINHOS_SECRET_KEY`.
 
-Quando criar o seu bot no `@BotFather`, defina o token na sessão do PowerShell antes de iniciar o servidor (e preencha `@seu_canal` no cadastro do canal de destino):
+A validade padrão de uma conferência de preço antes do envio é de 6 horas (`ACHADINHOS_VALIDADE_OBSERVACAO_HORAS`), podendo também ser ajustada em minutos para ofertas relâmpago via `ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS`.
+
+Quando criar o seu bot no `@BotFather` e/ou obtiver o token de acesso do Mercado Livre, defina as credenciais apenas em variáveis de ambiente na sessão do PowerShell antes de operar:
 
 ```powershell
 $env:ACHADINHOS_TELEGRAM_TOKEN = "000000000:SEU_TOKEN_PRIVADO"
+$env:ACHADINHOS_ML_ACCESS_TOKEN = "SEU_ACCESS_TOKEN_ML"
+.\.venv\Scripts\python.exe manage.py coletar_mercado_livre --categoria MLB1574 --coleta-id piloto-01 --simular
 .\.venv\Scripts\python.exe manage.py runserver 127.0.0.1:8000
 ```
 
-Ao alterar filtros, fontes, comandos ou modelos, atualize no mesmo trabalho o guia correspondente, o exemplo afetado e as instruções de migração. Registre decisões de arquitetura e o escopo da entrega em [Arquitetura](docs/arquitetura.md).
+Se uma tentativa de envio ao Telegram sofrer queda de rede ou interrupção, a publicação ficará retida como `envio_incerto` até conferência no painel ou via `.\.venv\Scripts\python.exe manage.py conciliar_telegram <id_publicacao> --confirmar-ausencia` (ou `--mensagem-id <id>`).
+
+Ao alterar filtros, fontes, comandos ou modelos, atualize no mesmo trabalho o guia correspondente, o exemplo afetado e as instruções de migração. Registre decisões de arquitetura e o roteiro de evolução em [Arquitetura](docs/arquitetura.md).
