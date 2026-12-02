@@ -1,6 +1,8 @@
 # Achadinhos · base local
 
-O painel permite reunir anúncios do Mercado Livre e da Shopee, acompanhar mudanças de preço por variante, salvar buscas, vincular links oficiais de afiliado por canal e revisar ofertas antes da publicação. Você pode alimentar o catálogo por lote JSON ou pela **entrada assistida**, aprovar mensagens prontas com motivo verificável, copiar para o WhatsApp e disparar no Telegram quando o bot estiver configurado. A coleta remota automática nas APIs das lojas e a conciliação de relatórios de comissão entram nas próximas etapas.
+O painel reúne ofertas do Mercado Livre e da Shopee e acompanha o preço real por variante. Hoje você pode importar um lote JSON, registrar uma observação pelo painel (com extração automática de IDs da URL) ou consultar o ranking do Mercado Livre com um token de acesso. Buscas salvas podem abastecer e autoaprovar candidatas para múltiplos canais/grupos, e o motor despacha respeitando janela de horário, cota diária, piso mínimo de 60s por número/bot e janela sem repetição de 1h a 7 dias.
+
+O objetivo final — **exclusivamente para uso próprio como afiliado** — é configurar categorias, grupos e horários uma vez e operar tanto o ciclo 24h via API (Shopee e Mercado Livre) quanto a captura rápida em 1 clique por extensão do Chrome, com cálculo automático de cupons no envio e foto com `@canal`. [Roteiro de produto do motor](docs/arquitetura.md#roteiro-de-produto-do-motor-pessoal-24h)
 
 ## Primeiro uso no Windows
 
@@ -82,8 +84,11 @@ Quando criar o seu bot no `@BotFather` e/ou obtiver o token de acesso do Mercado
 $env:ACHADINHOS_TELEGRAM_TOKEN = "000000000:SEU_TOKEN_PRIVADO"
 $env:ACHADINHOS_ML_ACCESS_TOKEN = "SEU_ACCESS_TOKEN_ML"
 .\.venv\Scripts\python.exe manage.py coletar_mercado_livre --categoria MLB1574 --coleta-id piloto-01 --simular
+.\.venv\Scripts\python.exe manage.py rodar_motor --simular --uma-vez
 .\.venv\Scripts\python.exe manage.py runserver 127.0.0.1:8000
 ```
+
+O comando `rodar_motor` exige explicitamente `--simular` (projeção segura da fila, janelas de horário, cota diária e cadência sem disparar mensagens) ou `--executar` (despacho real para canais de Telegram ativos, usado a partir do piloto da Etapa 3). Você também pode ensaiar horários específicos com `--simular --uma-vez --agora "2026-12-01T23:30:00-03:00"` ou clicar em **Simular fila agora** em **Execuções do motor** no painel.
 
 Se uma tentativa de envio ao Telegram sofrer queda de rede ou interrupção, a publicação ficará retida como `envio_incerto` até conferência no painel ou via `.\.venv\Scripts\python.exe manage.py conciliar_telegram <id_publicacao> --confirmar-ausencia` (ou `--mensagem-id <id>`).
 

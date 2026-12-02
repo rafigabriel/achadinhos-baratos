@@ -67,6 +67,16 @@
           </p>
         {% endif %}
 
+        {% if previsao_motor %}
+          <p class="help">
+            <strong>Previsão no motor de horários ({{ previsao_motor.acao }}):</strong>
+            {{ previsao_motor.detalhe }}
+            {% if previsao_motor.alerta_validade %}
+              <br><strong style="color: #b55b00;">{{ previsao_motor.alerta_validade }}</strong>
+            {% endif %}
+          </p>
+        {% endif %}
+
         {% if eh_telegram and not telegram_pronto and aberta_para_curadoria %}
           <p class="help">
             <strong>Telegram pendente de configuração:</strong> enquanto o endereço do canal e a variável

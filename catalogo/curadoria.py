@@ -268,11 +268,33 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
         bloqueios.append("A conta de afiliado associada ao link está inativa.")
 
     if ultima is not None:
-        limite_quarentena = instante - timedelta(hours=JANELA_QUARENTENA_HORAS)
+        horas_quarentena = int(getattr(canal, "quarentena_horas", None) or JANELA_QUARENTENA_HORAS)
+        escopo_anuncio = getattr(canal, "escopo_quarentena", "variante") == "anuncio"
+        limite_quarentena = instante - timedelta(hours=horas_quarentena)
+        filtro_escopo = (
+            {"oferta__plataforma": oferta.plataforma, "oferta__anuncio_id": oferta.anuncio_id}
+            if escopo_anuncio
+            else {"oferta": oferta}
+        )
+        if escopo_anuncio:
+            incerta_mesmo_anuncio = (
+                Publicacao.objects.exclude(pk=publicacao.pk)
+                .filter(
+                    **filtro_escopo,
+                    canal=canal,
+                    estado=EstadoPublicacao.ENVIO_INCERTO,
+                )
+                .exists()
+            )
+            if incerta_mesmo_anuncio:
+                bloqueios.append(
+                    "Outra variante deste anúncio está com envio incerto pendente de conferência neste canal."
+                )
+
         anterior_recente = (
             Publicacao.objects.exclude(pk=publicacao.pk)
             .filter(
-                oferta=oferta,
+                **filtro_escopo,
                 canal=canal,
                 estado__in=[EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA],
                 publicada_em__isnull=False,
@@ -282,10 +304,12 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
             .first()
         )
         if anterior_recente is not None:
+            permitir_queda = bool(getattr(canal, "permitir_republicacao_queda", True))
             teto_queda = (anterior_recente.preco_referencia * FATOR_QUEDA_REPUBLICACAO).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
-            if ultima.preco <= teto_queda:
+            rotulo_alvo = "Anúncio já publicado" if escopo_anuncio and anterior_recente.oferta_id != oferta.pk else "Oferta já publicada"
+            if permitir_queda and ultima.preco <= teto_queda:
                 queda_pct = int(
                     (
                         ((anterior_recente.preco_referencia - ultima.preco) / anterior_recente.preco_referencia)
@@ -294,11 +318,16 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
                 )
                 motivo_republicacao = (
                     f"Nova queda de {queda_pct}% em relação à publicação anterior de "
-                    f"R$ {formatar_reais(anterior_recente.preco_referencia)} dentro da janela de 72h."
+                    f"R$ {formatar_reais(anterior_recente.preco_referencia)} dentro da janela de {horas_quarentena}h."
+                )
+            elif not permitir_queda:
+                bloqueios.append(
+                    f"{rotulo_alvo} neste canal há menos de {horas_quarentena}h "
+                    f"(R$ {formatar_reais(anterior_recente.preco_referencia)}); repetição antecipada desativada no canal."
                 )
             else:
                 bloqueios.append(
-                    f"Oferta já publicada neste canal há menos de {JANELA_QUARENTENA_HORAS}h "
+                    f"{rotulo_alvo} neste canal há menos de {horas_quarentena}h "
                     f"(R$ {formatar_reais(anterior_recente.preco_referencia)}) sem nova queda mínima de 10%."
                 )
 

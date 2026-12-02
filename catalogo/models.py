@@ -1,12 +1,30 @@
+from datetime import time
 from decimal import Decimal
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models import Case, Exists, F, IntegerField, OuterRef, Subquery, When
 from django.utils import timezone
 from django.utils.timezone import is_aware
+
+
+DIAS_SEMANA_OPCOES = (
+    ("0", "Segunda-feira"),
+    ("1", "Terça-feira"),
+    ("2", "Quarta-feira"),
+    ("3", "Quinta-feira"),
+    ("4", "Sexta-feira"),
+    ("5", "Sábado"),
+    ("6", "Domingo"),
+)
+
+
+class EscopoQuarentena(models.TextChoices):
+    VARIANTE = "variante", "Por variante (oferta exata)"
+    ANUNCIO = "anuncio", "Por anúncio (todas as variantes)"
 
 
 class Plataforma(models.TextChoices):
@@ -279,6 +297,68 @@ class CanalDestino(models.Model):
     aceita_mercado_livre = models.BooleanField("habilitado para Mercado Livre", default=False)
     aceita_shopee = models.BooleanField("habilitado para Shopee", default=False)
     ativo = models.BooleanField(default=True)
+    pausado = models.BooleanField(
+        "envio automático pausado",
+        default=False,
+        help_text="Retém disparos do motor neste canal sem bloquear vínculos de link ou curadoria.",
+    )
+    identidade_remetente = models.CharField(
+        "identidade do remetente (bot ou número)",
+        max_length=120,
+        blank=True,
+        help_text="Opcional (ex.: @meu_bot ou chip-wa-01). Canais com o mesmo remetente compartilham o intervalo entre envios.",
+    )
+    fuso_horario = models.CharField(
+        "fuso horário",
+        max_length=64,
+        default="America/Sao_Paulo",
+        help_text="Identificador IANA do fuso horário usado na janela e na cota diária.",
+    )
+    dias_ativos = models.CharField(
+        "dias ativos da semana",
+        max_length=20,
+        default="0,1,2,3,4,5,6",
+        help_text="Códigos de 0 (Segunda) a 6 (Domingo) separados por vírgula.",
+    )
+    operar_24h = models.BooleanField(
+        "operar 24 horas nos dias ativos",
+        default=False,
+    )
+    janela_inicio = models.TimeField("abertura da janela", default=time(8, 0))
+    janela_fim = models.TimeField("fechamento da janela", default=time(22, 0))
+    limite_diario = models.PositiveSmallIntegerField(
+        "limite diário de envios",
+        default=20,
+        validators=[MinValueValidator(1), MaxValueValidator(500)],
+    )
+    intervalo_minimo_segundos = models.PositiveIntegerField(
+        "intervalo mínimo entre envios (segundos)",
+        default=60,
+        validators=[MinValueValidator(60), MaxValueValidator(86400)],
+        help_text="Mínimo de 60 segundos (máximo de 1 mensagem por minuto por canal e por número/bot).",
+    )
+    variacao_maxima_segundos = models.PositiveIntegerField(
+        "variação adicional máxima (segundos)",
+        default=20,
+        validators=[MaxValueValidator(3600)],
+    )
+    quarentena_horas = models.PositiveSmallIntegerField(
+        "janela sem repetir oferta (horas)",
+        default=72,
+        validators=[MinValueValidator(1), MaxValueValidator(168)],
+        help_text="Período mínimo antes de repetir a mesma oferta/anúncio neste canal (1h a 168h = 7 dias).",
+    )
+    escopo_quarentena = models.CharField(
+        "escopo da janela de repetição",
+        max_length=16,
+        choices=EscopoQuarentena.choices,
+        default=EscopoQuarentena.VARIANTE,
+    )
+    permitir_republicacao_queda = models.BooleanField(
+        "permitir republicar antes da janela se cair >= 10%",
+        default=True,
+        help_text="Desmarque para bloquear qualquer repetição durante toda a janela (1h a 7 dias), mesmo com nova queda de preço.",
+    )
 
     class Meta:
         verbose_name = "canal de destino"
@@ -289,6 +369,27 @@ class CanalDestino(models.Model):
                 condition=models.Q(aceita_mercado_livre=False) | models.Q(publico=True),
                 name="canal_ml_exige_publico",
             ),
+            models.CheckConstraint(
+                condition=models.Q(limite_diario__gte=1) & models.Q(limite_diario__lte=500),
+                name="canal_limite_diario_valido",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(intervalo_minimo_segundos__gte=60)
+                & models.Q(intervalo_minimo_segundos__lte=86400),
+                name="canal_intervalo_minimo_valido",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(variacao_maxima_segundos__lte=3600),
+                name="canal_variacao_maxima_valida",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(quarentena_horas__gte=1) & models.Q(quarentena_horas__lte=168),
+                name="canal_quarentena_horas_valida",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(operar_24h=True) | ~models.Q(janela_inicio=models.F("janela_fim")),
+                name="canal_janela_distinta_salvo_24h",
+            ),
         ]
 
     def aceita_plataforma(self, plataforma):
@@ -298,18 +399,67 @@ class CanalDestino(models.Model):
             return self.aceita_shopee
         return False
 
+    def dias_ativos_conjunto(self) -> set[int]:
+        bruto = (self.dias_ativos or "").strip()
+        if not bruto:
+            return set()
+        dias = set()
+        for parte in bruto.split(","):
+            item = parte.strip()
+            if item in {"0", "1", "2", "3", "4", "5", "6"}:
+                dias.add(int(item))
+        return dias
+
+    def remetente_efetivo(self) -> str:
+        informado = (self.identidade_remetente or "").strip()
+        if informado:
+            return informado.lower()
+        if self.tipo == TipoCanal.TELEGRAM:
+            return "telegram:padrao"
+        return f"canal:{self.pk or self.nome}"
+
     def clean(self):
         super().clean()
-        if isinstance(self.nome, str):
-            self.nome = self.nome.strip()
-        if isinstance(self.identificador_externo, str):
-            self.identificador_externo = self.identificador_externo.strip()
+        for campo in ("nome", "identificador_externo", "identidade_remetente", "fuso_horario"):
+            valor = getattr(self, campo, None)
+            if isinstance(valor, str):
+                setattr(self, campo, valor.strip())
+
+        erros = {}
         if not self.nome:
-            raise ValidationError({"nome": "Informe um nome válido para o canal."})
+            erros["nome"] = "Informe um nome válido para o canal."
         if self.aceita_mercado_livre and not self.publico:
-            raise ValidationError(
-                {"publico": "O Mercado Livre exige que canais de divulgação sejam públicos e abertos."}
+            erros["publico"] = "O Mercado Livre exige que canais de divulgação sejam públicos e abertos."
+
+        if not self.fuso_horario:
+            erros["fuso_horario"] = "Informe um fuso horário válido, como America/Sao_Paulo."
+        else:
+            try:
+                ZoneInfo(self.fuso_horario)
+            except (ZoneInfoNotFoundError, ValueError):
+                erros["fuso_horario"] = "Fuso horário desconhecido. Use um identificador IANA como America/Sao_Paulo."
+
+        partes_dias = [
+            p.strip() for p in (self.dias_ativos or "").split(",") if p.strip() != ""
+        ]
+        codigos_validos = {"0", "1", "2", "3", "4", "5", "6"}
+        if not partes_dias or any(p not in codigos_validos for p in partes_dias):
+            erros["dias_ativos"] = "Selecione ao menos um dia válido da semana (0=Segunda a 6=Domingo)."
+        else:
+            self.dias_ativos = ",".join(sorted(set(partes_dias), key=int))
+
+        if (
+            not self.operar_24h
+            and self.janela_inicio is not None
+            and self.janela_fim is not None
+            and self.janela_inicio == self.janela_fim
+        ):
+            erros["janela_fim"] = (
+                "Defina horários de abertura e fechamento distintos ou marque Operar 24 horas."
             )
+
+        if erros:
+            raise ValidationError(erros)
 
     def __str__(self):
         return f"{self.nome} ({self.get_tipo_display()})"
@@ -439,21 +589,52 @@ class BuscaSalva(models.Model):
         related_name="buscas_salvas",
         verbose_name="canal de destino padrão",
     )
+    canais_extras = models.ManyToManyField(
+        CanalDestino,
+        blank=True,
+        related_name="buscas_extras",
+        verbose_name="outros canais/grupos de destino",
+        help_text="Opcional. Alimenta múltiplos grupos/canais a partir desta mesma busca salva.",
+    )
+    abastecer_fila = models.BooleanField(
+        "abastecer fila automaticamente no motor",
+        default=False,
+        help_text="Enfileira sozinho candidatos elegíveis desta busca nos canais vinculados.",
+    )
+    auto_aprovar = models.BooleanField(
+        "autoaprovar candidatos sem pendências",
+        default=False,
+        help_text="Aprova automaticamente para envio quando preço estiver recente, com link ativo do canal e sem bloqueios.",
+    )
 
     class Meta:
         verbose_name = "busca salva"
         verbose_name_plural = "buscas salvas"
 
+    def canais_alvo_ativos(self) -> list[CanalDestino]:
+        mapa: dict[int, CanalDestino] = {}
+        if self.canal_destino_id and self.canal_destino and self.canal_destino.ativo:
+            mapa[self.canal_destino.pk] = self.canal_destino
+        if self.pk:
+            for extra in self.canais_extras.filter(ativo=True).order_by("pk"):
+                mapa[extra.pk] = extra
+        return [mapa[k] for k in sorted(mapa)]
+
     def clean(self):
         super().clean()
+        erros = {}
         if (
             self.plataforma
             and self.canal_destino_id
             and not self.canal_destino.aceita_plataforma(self.plataforma)
         ):
-            raise ValidationError(
-                {"canal_destino": "O canal escolhido não está habilitado para a plataforma desta busca."}
+            erros["canal_destino"] = "O canal escolhido não está habilitado para a plataforma desta busca."
+        if self.auto_aprovar and not self.abastecer_fila:
+            erros["auto_aprovar"] = (
+                "Marque também 'Abastecer fila automaticamente no motor' para usar a autoaprovação."
             )
+        if erros:
+            raise ValidationError(erros)
 
     def resultados(self):
         criterios = {"ultima_coleta__isnull": False}
@@ -537,6 +718,12 @@ class Publicacao(models.Model):
         blank=True,
         help_text="No Telegram, guarda o message_id retornado pela API para evitar duplicidade.",
     )
+    agendada_para = models.DateTimeField(
+        "não enviar antes de",
+        null=True,
+        blank=True,
+        help_text="Opcional. Se preenchido, o motor aguarda este horário antes de despachar a oferta aprovada.",
+    )
     envio_reservado_em = models.DateTimeField("envio reservado em", null=True, blank=True)
     tentativa_envio_em = models.DateTimeField("última tentativa de envio", null=True, blank=True)
     detalhe_incerteza = models.CharField(
@@ -587,7 +774,13 @@ class Publicacao(models.Model):
         erros = {}
         if self.criada_em is None or not is_aware(self.criada_em):
             erros["criada_em"] = "A data de criação deve incluir o fuso horário."
-        for campo_data in ("envio_reservado_em", "tentativa_envio_em", "publicada_em", "encerrada_em"):
+        for campo_data in (
+            "agendada_para",
+            "envio_reservado_em",
+            "tentativa_envio_em",
+            "publicada_em",
+            "encerrada_em",
+        ):
             instante = getattr(self, campo_data)
             if instante is not None and not is_aware(instante):
                 erros[campo_data] = "Informe data e hora com fuso horário."
@@ -631,3 +824,76 @@ class Publicacao(models.Model):
 
     def __str__(self):
         return f"{self.oferta.titulo} → {self.canal.nome} ({self.get_estado_display()})"
+
+
+class ConfiguracaoMotor(models.Model):
+    """Controle global único (pk=1) para pausar ou retomar todos os disparos do motor."""
+
+    pausa_global = models.BooleanField(
+        "pausar todos os envios do motor",
+        default=False,
+        help_text="Quando marcado, nenhum canal dispara mensagens automáticas até ser desmarcado.",
+    )
+    motivo_pausa = models.CharField("motivo da pausa global", max_length=240, blank=True)
+    atualizado_em = models.DateTimeField("atualizado em", auto_now=True)
+
+    class Meta:
+        verbose_name = "configuração global do motor"
+        verbose_name_plural = "configuração global do motor"
+
+    def clean(self):
+        super().clean()
+        if isinstance(self.motivo_pausa, str):
+            self.motivo_pausa = self.motivo_pausa.strip()
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def obter(cls) -> "ConfiguracaoMotor":
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self):
+        situacao = "Pausado" if self.pausa_global else "Liberado"
+        return f"Motor global ({situacao})"
+
+
+class ExecucaoMotor(models.Model):
+    """Registro auditável de cada ciclo do motor de fila e horários (simulação ou execução)."""
+
+    class Modo(models.TextChoices):
+        SIMULACAO = "simulacao", "Simulação"
+        EXECUCAO = "execucao", "Execução real"
+
+    class Estado(models.TextChoices):
+        EM_ANDAMENTO = "em_andamento", "Em andamento"
+        CONCLUIDA = "concluida", "Concluída"
+        FALHA = "falha", "Falha"
+
+    modo = models.CharField(max_length=16, choices=Modo.choices, default=Modo.SIMULACAO)
+    estado = models.CharField(max_length=16, choices=Estado.choices, default=Estado.EM_ANDAMENTO)
+    instante_referencia = models.DateTimeField("horário avaliado", default=timezone.now)
+    iniciada_em = models.DateTimeField("iniciada em", default=timezone.now)
+    concluida_em = models.DateTimeField("concluída em", null=True, blank=True)
+    abastecidas = models.PositiveIntegerField("auto-enfileiradas pelas buscas", default=0)
+    avaliadas = models.PositiveIntegerField("publicações aprovadas avaliadas", default=0)
+    prontas_agora = models.PositiveIntegerField("liberadas neste ciclo", default=0)
+    enviadas = models.PositiveIntegerField("enviadas com sucesso", default=0)
+    retidas = models.PositiveIntegerField("retidas na fila", default=0)
+    devolvidas_revisao = models.PositiveIntegerField("bloqueadas / devolvidas à revisão", default=0)
+    erros = models.PositiveIntegerField("falhas no envio", default=0)
+    decisoes = models.JSONField("detalhamento por publicação", default=list, blank=True)
+    resumo_erro = models.TextField("detalhe de falha", blank=True)
+
+    class Meta:
+        verbose_name = "execução do motor"
+        verbose_name_plural = "execuções do motor"
+        ordering = ["-iniciada_em", "-pk"]
+
+    def __str__(self):
+        return (
+            f"{self.get_modo_display()} em {timezone.localtime(self.instante_referencia):%d/%m/%Y %H:%M} "
+            f"({self.get_estado_display()})"
+        )

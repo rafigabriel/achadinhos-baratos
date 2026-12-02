@@ -1,0 +1,44 @@
+{% extends "admin/change_form.html" %}
+{% block after_field_sets %}
+  {{ block.super }}
+  {% if original and original.decisoes %}
+    <fieldset class="module aligned">
+      <h2>Decisões por publicação neste ciclo</h2>
+      <div class="results">
+        <table style="width: 100%;">
+          <thead>
+            <tr>
+              <th>Publicação</th>
+              <th>Oferta</th>
+              <th>Canal</th>
+              <th>Ação</th>
+              <th>Motivo</th>
+              <th>Detalhe</th>
+              <th>Horário previsto</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for item in original.decisoes %}
+              <tr>
+                <td><a href="{% url 'admin:catalogo_publicacao_change' item.publicacao_id %}">#{{ item.publicacao_id }}</a></td>
+                <td>{{ item.oferta_titulo }}</td>
+                <td>{{ item.canal_nome }}</td>
+                <td><strong>{{ item.acao }}</strong></td>
+                <td><code>{{ item.codigo_motivo }}</code></td>
+                <td>
+                  {{ item.detalhe }}
+                  {% if item.alerta_validade %}
+                    <br><strong style="color: #b55b00;">{{ item.alerta_validade }}</strong>
+                  {% endif %}
+                </td>
+                <td>{{ item.horario_previsto|default:"—" }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </fieldset>
+  {% elif original %}
+    <p class="help">Nenhuma publicação aprovada estava na fila no instante avaliado.</p>
+  {% endif %}
+{% endblock %}

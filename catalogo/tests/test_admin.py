@@ -133,6 +133,31 @@ class TestesDoPainel(TestCase):
             fetch_redirect_response=False,
         )
 
+        # Também extrai MLB e MLBU automaticamente da URL moderna do navegador quando deixados em branco.
+        resposta_auto = self.client.post(
+            reverse("admin:catalogo_oferta_registrar"),
+            {
+                "plataforma": "mercado_livre",
+                "anuncio_id": "",
+                "vendedor_id": "",
+                "variante": "Branco G",
+                "titulo": "Camiseta Dry Fit Corrida",
+                "categoria": "Moda e Esporte",
+                "url": (
+                    "https://www.mercadolivre.com.br/camiseta-dry-fit/up/MLBU5659825187"
+                    "?pdp_filters=item_id%3AMLB7891075750#polycard_client=search-desktop"
+                ),
+                "observado_em": "2026-11-30T14:45",
+                "preco": "28,99",
+                "disponivel": "on",
+                "elegivel": "true",
+            },
+        )
+        self.assertEqual(resposta_auto.status_code, 302)
+        oferta_auto = Oferta.objects.get(anuncio_id="MLB7891075750")
+        self.assertEqual(oferta_auto.vendedor_id, "MLBU5659825187")
+        self.assertNotIn("#", oferta_auto.url)
+
     def test_cadastro_assistido_de_link_afiliado_preenche_apoio_e_substitui_ativo(self):
         conta = ContaAfiliado.objects.create(nome="ML Oficial", plataforma=Plataforma.MERCADO_LIVRE)
         canal = CanalDestino.objects.create(

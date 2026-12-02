@@ -1,0 +1,12 @@
+{% extends "admin/change_list.html" %}
+{% block object-tools-items %}
+  {% if perms.catalogo.add_execucaomotor %}
+    <li>
+      <form method="post" action="{% url 'admin:catalogo_execucaomotor_simular' %}" style="display: inline;">
+        {% csrf_token %}
+        <button type="submit" class="button" style="cursor: pointer;">Simular fila agora</button>
+      </form>
+    </li>
+  {% endif %}
+  {{ block.super }}
+{% endblock %}

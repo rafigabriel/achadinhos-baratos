@@ -11,8 +11,11 @@ from django.utils.formats import number_format
 from django.utils.html import format_html
 
 from .admin_coleta import ExecucaoColetaAdmin
+from .admin_motor import ConfiguracaoMotorAdmin, ExecucaoMotorAdmin
 from .curadoria import analisar_sinais_oferta, diagnosticar_publicacao
 from .forms import (
+    BuscaSalvaForm,
+    CanalDestinoForm,
     LinkAfiliadoForm,
     ObservacaoAssistidaForm,
     PublicacaoCriacaoForm,
@@ -21,9 +24,11 @@ from .forms import (
 from .models import (
     BuscaSalva,
     CanalDestino,
+    ConfiguracaoMotor,
     ContaAfiliado,
     EstadoPublicacao,
     ExecucaoColeta,
+    ExecucaoMotor,
     LinkAfiliado,
     Observacao,
     Oferta,
@@ -31,6 +36,7 @@ from .models import (
     Publicacao,
     TipoCanal,
 )
+from .motor import prever_publicacao_no_motor
 from .servicos import (
     aprovar_publicacao,
     atualizar_rascunho_publicacao,
@@ -49,6 +55,8 @@ admin.site.site_header = "Achadinhos · Curadoria"
 admin.site.site_title = "Painel de achadinhos"
 admin.site.index_title = "Painel de curadoria"
 admin.site.register(ExecucaoColeta, ExecucaoColetaAdmin)
+admin.site.register(ConfiguracaoMotor, ConfiguracaoMotorAdmin)
+admin.site.register(ExecucaoMotor, ExecucaoMotorAdmin)
 
 
 class CatalogoImportadoAdmin(admin.ModelAdmin):
@@ -245,9 +253,74 @@ class ContaAfiliadoAdmin(admin.ModelAdmin):
 
 @admin.register(CanalDestino)
 class CanalDestinoAdmin(admin.ModelAdmin):
-    list_display = ("nome", "tipo", "publico", "aceita_mercado_livre", "aceita_shopee", "ativo")
-    list_filter = ("tipo", "publico", "aceita_mercado_livre", "aceita_shopee", "ativo")
-    search_fields = ("nome", "identificador_externo")
+    form = CanalDestinoForm
+    list_display = (
+        "nome",
+        "tipo",
+        "janela_resumo",
+        "limite_diario",
+        "quarentena_horas",
+        "pausado",
+        "publico",
+        "aceita_mercado_livre",
+        "aceita_shopee",
+        "ativo",
+    )
+    list_filter = ("tipo", "pausado", "publico", "aceita_mercado_livre", "aceita_shopee", "ativo")
+    search_fields = ("nome", "identificador_externo", "identidade_remetente")
+    actions = ("pausar_envio_automatico", "retomar_envio_automatico")
+    fieldsets = (
+        (
+            "Identificação e conformidade",
+            {
+                "fields": (
+                    "nome",
+                    "tipo",
+                    "identificador_externo",
+                    "publico",
+                    "aceita_mercado_livre",
+                    "aceita_shopee",
+                    "ativo",
+                )
+            },
+        ),
+        (
+            "Motor de horários, cadência e repetição",
+            {
+                "fields": (
+                    "pausado",
+                    "identidade_remetente",
+                    "fuso_horario",
+                    "dias_ativos_opcoes",
+                    "operar_24h",
+                    "janela_inicio",
+                    "janela_fim",
+                    "limite_diario",
+                    "intervalo_minimo_segundos",
+                    "variacao_maxima_segundos",
+                    "quarentena_horas",
+                    "escopo_quarentena",
+                    "permitir_republicacao_queda",
+                )
+            },
+        ),
+    )
+
+    @admin.display(description="Janela")
+    def janela_resumo(self, obj):
+        if obj.operar_24h:
+            return f"24h ({obj.fuso_horario})"
+        return f"{obj.janela_inicio:%H:%M}–{obj.janela_fim:%H:%M}"
+
+    @admin.action(description="Pausar envio automático nos canais selecionados")
+    def pausar_envio_automatico(self, request, queryset):
+        atualizados = queryset.update(pausado=True)
+        self.message_user(request, f"{atualizados} canal(is) pausado(s) no motor.", level=messages.INFO)
+
+    @admin.action(description="Retomar envio automático nos canais selecionados")
+    def retomar_envio_automatico(self, request, queryset):
+        atualizados = queryset.update(pausado=False)
+        self.message_user(request, f"{atualizados} canal(is) liberado(s) no motor.", level=messages.SUCCESS)
 
 
 @admin.register(LinkAfiliado)
@@ -345,9 +418,27 @@ class LinkAfiliadoAdmin(admin.ModelAdmin):
 
 @admin.register(BuscaSalva)
 class BuscaSalvaAdmin(admin.ModelAdmin):
-    list_display = ("nome", "plataforma", "categoria", "preco_maximo", "canal_destino", "ver_previa")
-    list_filter = ("plataforma", "apenas_disponiveis", "apenas_elegiveis", "canal_destino")
+    form = BuscaSalvaForm
+    list_display = (
+        "nome",
+        "plataforma",
+        "categoria",
+        "preco_maximo",
+        "canal_destino",
+        "abastecer_fila",
+        "auto_aprovar",
+        "ver_previa",
+    )
+    list_filter = (
+        "plataforma",
+        "abastecer_fila",
+        "auto_aprovar",
+        "apenas_disponiveis",
+        "apenas_elegiveis",
+        "canal_destino",
+    )
     list_select_related = ("canal_destino",)
+    filter_horizontal = ("canais_extras",)
     search_fields = ("nome", "categoria", "termo")
     readonly_fields = ("ver_previa",)
 
@@ -525,6 +616,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 "motivo_selecao",
                 "motivo_republicacao",
                 "busca_origem",
+                "agendada_para",
                 "texto_mensagem",
                 "motivo_decisao",
                 "criada_em",
@@ -538,6 +630,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "motivo_selecao",
             "motivo_republicacao",
             "busca_origem",
+            "agendada_para",
             "texto_mensagem",
             "id_mensagem_externa",
             "publicada_em",
@@ -570,7 +663,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
         if not em_incerteza:
             somente_leitura.append("id_mensagem_externa")
         if em_incerteza or obj.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
-            somente_leitura.extend(["busca_origem", "texto_mensagem"])
+            somente_leitura.extend(["busca_origem", "agendada_para", "texto_mensagem"])
         return tuple(somente_leitura)
 
     def get_changeform_initial_data(self, request):
@@ -620,6 +713,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
                     "publicacao_obj": obj,
                     "analise_oferta": analise,
                     "diagnostico": diagnostico,
+                    "previsao_motor": prever_publicacao_no_motor(obj),
                     "eh_telegram": eh_telegram,
                     "telegram_pronto": bool(
                         eh_telegram and obj.canal.identificador_externo and obter_token_telegram()

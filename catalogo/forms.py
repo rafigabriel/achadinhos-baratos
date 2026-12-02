@@ -1,11 +1,22 @@
+import re
 from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
 
 from django import forms
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
 from .curadoria import analisar_sinais_oferta, montar_mensagem_oferta
-from .models import EstadoPublicacao, LinkAfiliado, Oferta, Plataforma, Publicacao
+from .models import (
+    DIAS_SEMANA_OPCOES,
+    BuscaSalva,
+    CanalDestino,
+    EstadoPublicacao,
+    LinkAfiliado,
+    Oferta,
+    Plataforma,
+    Publicacao,
+)
 from .servicos import PLACEHOLDER_LINK, registrar_observacao
 
 
@@ -23,15 +34,71 @@ def _instante_padrao():
     return timezone.localtime().replace(second=0, microsecond=0)
 
 
+def _extrair_identidade_da_url(plataforma: str, url: str) -> tuple[str, str, str]:
+    """Devolve (url_sem_fragmento, anuncio_sugerido, vendedor_sugerido)."""
+    try:
+        partes = urlsplit(url)
+    except ValueError:
+        return url, "", ""
+
+    url_limpa = partes._replace(fragment="").geturl() if partes.fragment else url
+    anuncio = ""
+    vendedor = ""
+    caminho = partes.path or ""
+    params = parse_qs(partes.query or "")
+
+    if plataforma == Plataforma.MERCADO_LIVRE:
+        for texto_busca in (
+            *(params.get("item_id", [])),
+            *(params.get("wid", [])),
+            *(params.get("pdp_filters", [])),
+        ):
+            achado = re.search(r"MLB-?(\d{5,20})", texto_busca, flags=re.IGNORECASE)
+            if achado:
+                anuncio = f"MLB{achado.group(1)}"
+                break
+        if not anuncio:
+            achado_caminho = re.search(r"/(?:p/)?MLB-?(\d{5,20})\b", caminho, flags=re.IGNORECASE)
+            if achado_caminho:
+                anuncio = f"MLB{achado_caminho.group(1)}"
+
+        achado_up = re.search(r"/up/(MLBU\d{5,24})\b", caminho, flags=re.IGNORECASE)
+        if achado_up:
+            vendedor = achado_up.group(1).upper()
+        elif params.get("seller_id"):
+            vendedor = params["seller_id"][0].strip()
+
+    elif plataforma == Plataforma.SHOPEE:
+        achado_prod = re.search(r"/product/(\d+)/(\d+)", caminho)
+        if achado_prod:
+            vendedor, anuncio = achado_prod.group(1), achado_prod.group(2)
+        else:
+            achado_slug = re.search(r"-i\.(\d+)\.(\d+)\b", caminho)
+            if achado_slug:
+                vendedor, anuncio = achado_slug.group(1), achado_slug.group(2)
+
+    return url_limpa, anuncio, vendedor
+
+
 class ObservacaoAssistidaForm(forms.Form):
     plataforma = forms.ChoiceField(label="Plataforma", choices=Plataforma.choices)
-    anuncio_id = forms.CharField(label="ID do anúncio", max_length=120)
-    vendedor_id = forms.CharField(label="ID do vendedor", max_length=120)
+    anuncio_id = forms.CharField(
+        label="ID do anúncio",
+        max_length=120,
+        required=False,
+        help_text="Se ficar em branco, tenta extrair MLB... ou item_id automaticamente da URL.",
+    )
+    vendedor_id = forms.CharField(
+        label="ID do vendedor",
+        max_length=120,
+        required=False,
+        help_text="Se ficar em branco, extrai MLBU.../shop_id da URL quando disponível; caso contrário informe o apelido da loja.",
+    )
     variante = forms.CharField(
         label="Variante",
         max_length=160,
         initial="padrao",
-        help_text="Use padrao para anúncio sem variação ou identifique voltagem, cor ou kit.",
+        help_text="Use padrao para anúncio sem variação ou identifique voltagem, cor ou tamanho.",
     )
     titulo = forms.CharField(
         label="Título do produto",
@@ -82,6 +149,35 @@ class ObservacaoAssistidaForm(forms.Form):
         required=False,
         help_text="Deixe como Desconhecido se ainda não conferiu na sua conta de afiliado.",
     )
+
+    def clean(self):
+        dados = super().clean()
+        plataforma = dados.get("plataforma") or ""
+        url = (dados.get("url") or "").strip()
+        anuncio = (dados.get("anuncio_id") or "").strip()
+        vendedor = (dados.get("vendedor_id") or "").strip()
+
+        if url:
+            url_limpa, anuncio_url, vendedor_url = _extrair_identidade_da_url(plataforma, url)
+            dados["url"] = url_limpa
+            if not anuncio and anuncio_url:
+                anuncio = anuncio_url
+            if not vendedor and vendedor_url:
+                vendedor = vendedor_url
+
+        dados["anuncio_id"] = anuncio
+        dados["vendedor_id"] = vendedor
+        if not anuncio:
+            self.add_error(
+                "anuncio_id",
+                "Não foi possível extrair o ID do anúncio da URL; preencha-o manualmente.",
+            )
+        if not vendedor:
+            self.add_error(
+                "vendedor_id",
+                "Informe o identificador ou apelido do vendedor (não encontrado na URL).",
+            )
+        return dados
 
     @classmethod
     def inicial_para_oferta(cls, oferta: Oferta) -> dict:
@@ -253,10 +349,93 @@ class PublicacaoCriacaoForm(forms.ModelForm):
             )
 
 
+class CanalDestinoForm(forms.ModelForm):
+    dias_ativos_opcoes = forms.MultipleChoiceField(
+        label="Dias ativos da semana",
+        choices=DIAS_SEMANA_OPCOES,
+        widget=forms.CheckboxSelectMultiple,
+        required=True,
+        initial=["0", "1", "2", "3", "4", "5", "6"],
+        help_text="Selecione em quais dias o motor está autorizado a iniciar turnos de envio neste canal.",
+    )
+
+    class Meta:
+        model = CanalDestino
+        fields = (
+            "nome",
+            "tipo",
+            "identificador_externo",
+            "publico",
+            "aceita_mercado_livre",
+            "aceita_shopee",
+            "ativo",
+            "pausado",
+            "identidade_remetente",
+            "fuso_horario",
+            "dias_ativos_opcoes",
+            "operar_24h",
+            "janela_inicio",
+            "janela_fim",
+            "limite_diario",
+            "intervalo_minimo_segundos",
+            "variacao_maxima_segundos",
+            "quarentena_horas",
+            "escopo_quarentena",
+            "permitir_republicacao_queda",
+        )
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.dias_ativos:
+            atuais = [
+                parte.strip()
+                for parte in self.instance.dias_ativos.split(",")
+                if parte.strip() != ""
+            ]
+            if atuais:
+                self.fields["dias_ativos_opcoes"].initial = atuais
+
+    def clean(self):
+        dados = super().clean()
+        selecionados = dados.get("dias_ativos_opcoes") or []
+        if selecionados:
+            normalizado = ",".join(sorted(set(selecionados), key=int))
+            dados["dias_ativos"] = normalizado
+            self.instance.dias_ativos = normalizado
+        else:
+            self.instance.dias_ativos = ""
+        return dados
+
+
+class BuscaSalvaForm(forms.ModelForm):
+    class Meta:
+        model = BuscaSalva
+        fields = "__all__"
+
+    def clean(self):
+        dados = super().clean()
+        plataforma = dados.get("plataforma") or ""
+        extras = dados.get("canais_extras") or []
+        if plataforma and extras:
+            incompativeis = [c.nome for c in extras if not c.aceita_plataforma(plataforma)]
+            if incompativeis:
+                self.add_error(
+                    "canais_extras",
+                    f"Os seguintes canais não estão habilitados para a plataforma desta busca: {', '.join(incompativeis)}.",
+                )
+        return dados
+
+
 class PublicacaoEdicaoForm(forms.ModelForm):
     class Meta:
         model = Publicacao
-        fields = ("busca_origem", "texto_mensagem", "id_mensagem_externa", "motivo_decisao")
+        fields = (
+            "busca_origem",
+            "agendada_para",
+            "texto_mensagem",
+            "id_mensagem_externa",
+            "motivo_decisao",
+        )
         widgets = {
             "texto_mensagem": forms.Textarea(attrs={"rows": 8, "cols": 80}),
             "motivo_decisao": forms.TextInput(attrs={"size": 80}),

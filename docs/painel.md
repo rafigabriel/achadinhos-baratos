@@ -8,16 +8,21 @@ Com o banco migrado, o usuário administrativo criado e o servidor em execução
    - Deixe **Simular sem gravar** marcado na primeira consulta para inspecionar quantas variantes novas entrariam e eventuais candidatos ignorados.
    - Desmarque a simulação para persistir a execução. Na tela da coleta concluída, use o atalho **Criar busca nesta categoria até R$ 100** para abrir uma busca salva pré-preenchida.
 2. **Conferência e entrada assistida:** na seção **Ofertas**, pesquise por título, ID do anúncio, vendedor ou variante e use **Ver observações** para abrir o histórico da variante.
-   - Para cadastrar manualmente um anúncio visto no navegador sem montar JSON, clique em **Registrar observação** no topo de **Ofertas** (ou **Nova observação** na linha de uma variante já cadastrada).
+   - Para cadastrar manualmente um anúncio visto no navegador sem montar JSON, clique em **Registrar observação** no topo de **Ofertas** (ou **Nova observação** na linha de uma variante já cadastrada). Se você colar a URL completa do navegador (no Mercado Livre com `/up/MLBU...` e `item_id=MLB...`, ou na Shopee com `/product/<loja>/<item>` ou `-i.<loja>.<item>`), pode deixar **ID do anúncio** e **ID do vendedor** em branco que o painel extrai os identificadores e limpa fragmentos `#...` automaticamente.
    - Ao salvar pela entrada assistida, você pode clicar em **Salvar e vincular link de afiliado** para seguir direto ao cadastro do link oficial.
 
 A edição direta de observações passadas permanece bloqueada no painel: importação JSON, coleta MLB e entrada assistida passam pelo mesmo serviço transacional para preservar o histórico.
 
-## Configurar contas de afiliado e canais de destino
+## Configurar contas de afiliado, canais de destino e janelas do motor
 
 1. Em **Contas de afiliado**, cadastre suas contas do Mercado Livre e da Shopee informando o nome e, se desejar, a etiqueta padrão ou identificador no portal.
 2. Em **Canais de destino**, cadastre os canais planejados (Telegram, WhatsApp ou vitrine). Se você ainda não criou o canal no aplicativo, deixe **Endereço ou ID do canal** em branco por enquanto.
 3. Marque em cada canal quais lojas ele pode receber (**Habilitado para Mercado Livre** e/ou **Habilitado para Shopee**). Conforme a regra do programa, canais habilitados para o Mercado Livre precisam ser **públicos e abertos**.
+4. Na seção **Motor de horários, cadência e repetição** do canal, ajuste:
+   - **Envio automático pausado** (para segurar o motor naquele canal sem bloquear vínculo de links nem curadoria) e **Identidade do remetente** (informe o mesmo nome, ex.: `@meu_bot`, nos canais que usam o mesmo bot ou número para compartilhar o espaçamento);
+   - **Fuso horário**, **Dias ativos da semana**, **Operar 24 horas** ou **Abertura / Fechamento da janela** (janelas onde o fechamento é menor que a abertura, como `20:00`–`02:00`, cruzam a meia-noite automaticamente);
+   - **Limite diário de envios**, **Intervalo mínimo** (mínimo de `60s` = máx. 1 msg/min por canal e por número/bot) + **Variação adicional máxima** e **Janela sem repetir oferta** (de `1h` a `168h` = 7 dias, por `variante` ou por `anuncio` inteiro, podendo desmarcar **Permitir republicar antes da janela se cair >= 10%** para impedir qualquer repetição no período).
+5. Para estancar ou liberar todos os canais de uma só vez, abra **Configuração global do motor** e marque **Pausar todos os envios do motor**.
 
 ## Vincular o link oficial de afiliado
 
@@ -27,11 +32,12 @@ A edição direta de observações passadas permanece bloqueada no painel: impor
 4. Se a última observação da oferta veio de coleta automática com elegibilidade em aberto (`elegivel` desconhecido), marque **Confirmar elegibilidade para comissão na última observação** após validar que o portal gerou o link comissionado.
 5. O sistema valida se o link pertence a um domínio oficial de afiliado da mesma loja, impede colar por engano a URL crua do anúncio ou reaproveitar o link de outro anúncio, e mantém um único link ativo por combinação de **oferta + canal**. Para trocar o link ativo de um canal, marque **Substituir link ativo anterior deste canal**.
 
-## Criar e usar uma busca salva
+## Criar e usar uma busca salva (manual ou reposição automática da fila)
 
-1. Abra **Buscas salvas** e clique em **Adicionar**. Dê um nome que identifique a regra, como **Cozinha até R$ 100**, e escolha opcionalmente um **Canal de destino padrão** compatível com a plataforma filtrada.
+1. Abra **Buscas salvas** e clique em **Adicionar**. Dê um nome que identifique a regra, como **Cozinha até R$ 100**, escolha um **Canal de destino padrão** e, se quiser alimentar vários grupos com a mesma busca, selecione também **Outros canais/grupos de destino**.
 2. Para experimentar com o arquivo de demonstração, use a categoria **Casa e cozinha**, informe **100** como preço máximo e marque a opção de disponibilidade. Deixe a plataforma em branco para considerar as duas lojas.
-3. Salve. Na linha da busca, clique em **Ver resultados**. A prévia mostra o preço, o ranking, a variação de posição, a data da última coleta, a situação do **Link oficial** e o botão **Enviar à curadoria** (ou **Abrir revisão**, se já estiver na fila).
+3. Se quiser que o motor reponha sozinho uma fila vazia a partir desta busca, marque **Abastecer fila automaticamente no motor** (e opcionalmente **Autoaprovar candidatos sem pendências**, que só aprova ofertas frescas, com link oficial ativo daquele canal e fora da janela de repetição).
+4. Salve. Na linha da busca, clique em **Ver resultados**. A prévia mostra o preço, o ranking, a variação de posição, a data da última coleta, a situação do **Link oficial** e o botão **Enviar à curadoria** (ou **Abrir revisão**, se já estiver na fila).
 
 ## Revisar na fila de curadoria e publicar (WhatsApp e Telegram)
 
@@ -48,9 +54,15 @@ A edição direta de observações passadas permanece bloqueada no painel: impor
    - **Recuperação de envio incerto:** se o processo for interrompido, a rede cair ou ocorrer *timeout* durante o disparo ao Telegram, a publicação fica retida em **Envio incerto (conferir no canal)**. Confira visualmente o canal: pelo painel, use **Confirmar que saiu no canal** (informando opcionalmente o `message_id`) ou **Não saiu no canal (liberar reenvio)**; pelo terminal, após aguardar ao menos 2 minutos, você também pode usar `python manage.py conciliar_telegram <id> --mensagem-id <msg_id>` ou `--confirmar-ausencia`.
 6. Quando uma promoção publicada acabar, abra a publicação e use **Marcar como expirada** (ou **Encerrar e atualizar no Telegram**, que edita a mensagem publicada acrescentando `[OFERTA ENCERRADA]`). Para recusar uma oferta ainda em análise, registre o motivo e clique em **Descartar oferta**.
 
+## Simular a fila do motor de horários
+
+1. Ao revisar ou aprovar uma publicação, você pode preencher opcionalmente **Não enviar antes de** (`agendada_para`). Na tela de uma publicação **Aprovada**, o quadro de diagnóstico exibe a **Previsão no motor de horários** (se está pronta para o próximo ciclo ou retida por janela fechada, limite diário, cadência, canal manual ou pausa, além de alertar se a conferência de preço vencerá antes do horário previsto).
+2. Abra **Execuções do motor** e clique em **Simular fila agora** no canto superior direito (ou execute no terminal `python manage.py rodar_motor --simular --uma-vez`). O painel grava um registro auditável mostrando quantas publicações aprovadas foram avaliadas, qual ação ocorreria em cada uma, o motivo exato e o horário previsto na fila.
+
 ## Acesso de outra pessoa da equipe
 
 - **Consultar catálogo e prévia:** conceda visualização de **oferta**, **observação** e **busca salva**.
 - **Registrar observações pelo painel:** conceda também a permissão **Pode registrar observação assistida no painel** (em Oferta).
 - **Disparar coleta oficial no Mercado Livre:** conceda visualização e adição em **execução de coleta**.
-- **Curadoria e publicação:** conceda permissões de visualizar, adicionar e alterar **publicação** (a exclusão de ofertas já publicadas ou em envio incerto/reservado é bloqueada para preservar o histórico de auditoria e a janela de 72h).
+- **Simular fila no painel:** conceda visualização e adição em **execução do motor**.
+- **Curadoria e publicação:** conceda permissões de visualizar, adicionar e alterar **publicação** (a exclusão de ofertas já publicadas ou em envio incerto/reservado é bloqueada para preservar o histórico de auditoria e a janela de repetição).
