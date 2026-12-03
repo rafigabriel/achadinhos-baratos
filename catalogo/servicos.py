@@ -5,6 +5,7 @@ from django.db import DatabaseError, transaction
 from django.utils import timezone
 from django.utils.timezone import is_aware
 
+from .cupons import CalculoCupom, selecionar_melhor_cupom
 from .curadoria import (
     analisar_sinais_oferta,
     diagnosticar_publicacao,
@@ -172,6 +173,19 @@ def registrar_link_afiliado(
     return candidato, True
 
 
+def _aplicar_calculo_cupom_em_publicacao(pub: Publicacao, calculo: CalculoCupom | None):
+    if calculo is not None and calculo.aplicavel and calculo.cupom is not None:
+        pub.cupom = calculo.cupom
+        pub.preco_final = calculo.preco_final
+        pub.desconto_cupom = calculo.desconto_reais
+        pub.codigo_cupom_aplicado = calculo.codigo_efetivo
+    else:
+        pub.cupom = None
+        pub.preco_final = pub.preco_referencia
+        pub.desconto_cupom = calculo.desconto_reais if calculo is not None else pub.desconto_cupom
+        pub.codigo_cupom_aplicado = ""
+
+
 @transaction.atomic
 def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=None):
     """Coloca uma oferta em revisão para um canal (ou devolve o item aberto existente)."""
@@ -221,10 +235,19 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
     if analise.ultima_observacao is None:
         raise ValidationError("A oferta precisa ter ao menos uma observação antes da curadoria.")
 
+    obs_atual = analise.ultima_observacao
+    calculo = selecionar_melhor_cupom(
+        oferta_travada,
+        preco_bruto=obs_atual.preco,
+        categoria_atual=obs_atual.categoria,
+        agora=instante,
+    )
     texto = montar_mensagem_oferta(
         oferta_travada,
         link_ativo,
         analise=analise,
+        calculo_cupom=calculo,
+        agora=instante,
         placeholder_link=PLACEHOLDER_LINK,
     )
     publicacao = Publicacao(
@@ -233,22 +256,24 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
         busca_origem=busca_origem,
         link_afiliado=link_ativo,
         estado=EstadoPublicacao.EM_REVISAO,
-        preco_referencia=analise.ultima_observacao.preco,
+        preco_referencia=obs_atual.preco,
         motivo_selecao=analise.motivo_selecao,
         texto_mensagem=texto,
         criada_em=instante,
     )
+    _aplicar_calculo_cupom_em_publicacao(publicacao, calculo)
     publicacao.full_clean(validate_unique=False, validate_constraints=False)
     publicacao.save()
     return publicacao, True
 
 
 @transaction.atomic
-def atualizar_rascunho_publicacao(publicacao: Publicacao) -> Publicacao:
-    """Recalcula preço de referência, motivo verificável e mensagem padrão para item não enviado."""
+def atualizar_rascunho_publicacao(publicacao: Publicacao, *, agora=None) -> Publicacao:
+    """Recalcula preço de referência, cupom elegível, motivo verificável e mensagem padrão."""
+    instante = _validar_instante_opcional(agora, "criada_em")
     pub = (
         Publicacao.objects.select_for_update()
-        .select_related("oferta", "canal")
+        .select_related("oferta", "canal", "cupom")
         .get(pk=publicacao.pk)
     )
     _verificar_sem_reserva(pub)
@@ -259,14 +284,25 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao) -> Publicacao:
     if analise.ultima_observacao is None:
         raise ValidationError("A oferta não possui observações registradas.")
 
+    obs_atual = analise.ultima_observacao
     link_ativo = pub.oferta.links_afiliado.filter(canal=pub.canal, ativo=True).first()
+    calculo = selecionar_melhor_cupom(
+        pub.oferta,
+        preco_bruto=obs_atual.preco,
+        categoria_atual=obs_atual.categoria,
+        cupom_preferido=pub.cupom if pub.cupom_id else None,
+        agora=instante,
+    )
     pub.link_afiliado = link_ativo
-    pub.preco_referencia = analise.ultima_observacao.preco
+    pub.preco_referencia = obs_atual.preco
+    _aplicar_calculo_cupom_em_publicacao(pub, calculo)
     pub.motivo_selecao = analise.motivo_selecao
     pub.texto_mensagem = montar_mensagem_oferta(
         pub.oferta,
         link_ativo,
         analise=analise,
+        calculo_cupom=calculo,
+        agora=instante,
         placeholder_link=PLACEHOLDER_LINK,
     )
     if link_ativo is None and pub.estado == EstadoPublicacao.APROVADA:
@@ -281,34 +317,52 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
     _verificar_sem_reserva(pub)
     if pub.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
         raise ValidationError("A publicação não está aberta para curadoria.")
-    diag = diagnosticar_publicacao(pub, agora=agora)
+    instante = agora or timezone.now()
+    diag = diagnosticar_publicacao(pub, agora=instante)
     if diag.link_ativo is not None and pub.link_afiliado_id != diag.link_ativo.pk:
         antigo_url = pub.link_afiliado.url_afiliado if pub.link_afiliado_id else PLACEHOLDER_LINK
         pub.link_afiliado = diag.link_ativo
         if pub.texto_mensagem and antigo_url in pub.texto_mensagem:
             pub.texto_mensagem = pub.texto_mensagem.replace(antigo_url, diag.link_ativo.url_afiliado)
 
-    if (
+    precisa_regerar_por_queda_em_revisao = (
         not diag.deve_voltar_revisao
         and diag.ultima_observacao is not None
         and diag.ultima_observacao.preco < pub.preco_referencia
         and pub.estado == EstadoPublicacao.EM_REVISAO
-    ):
-        analise_queda = analisar_sinais_oferta(pub.oferta)
+    )
+    precisa_regerar_por_cupom = (
+        not diag.deve_voltar_revisao
+        and diag.ultima_observacao is not None
+        and diag.cupom_alterado
+    )
+
+    if precisa_regerar_por_queda_em_revisao or precisa_regerar_por_cupom:
+        analise_sync = analisar_sinais_oferta(pub.oferta)
         pub.preco_referencia = diag.ultima_observacao.preco
-        pub.motivo_selecao = analise_queda.motivo_selecao
+        _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
+        pub.motivo_selecao = analise_sync.motivo_selecao
         if texto_mensagem is None:
             pub.texto_mensagem = montar_mensagem_oferta(
                 pub.oferta,
                 pub.link_afiliado,
-                analise=analise_queda,
+                analise=analise_sync,
+                calculo_cupom=diag.calculo_cupom,
+                agora=instante,
                 placeholder_link=PLACEHOLDER_LINK,
             )
+    elif diag.calculo_cupom is not None and pub.preco_final is None:
+        _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
 
     if texto_mensagem is not None:
         pub.texto_mensagem = texto_mensagem
     elif not pub.texto_mensagem and diag.ultima_observacao is not None:
-        pub.texto_mensagem = montar_mensagem_oferta(pub.oferta, pub.link_afiliado)
+        pub.texto_mensagem = montar_mensagem_oferta(
+            pub.oferta,
+            pub.link_afiliado,
+            calculo_cupom=diag.calculo_cupom,
+            agora=instante,
+        )
     elif pub.link_afiliado_id and PLACEHOLDER_LINK in pub.texto_mensagem:
         pub.texto_mensagem = pub.texto_mensagem.replace(
             PLACEHOLDER_LINK, pub.link_afiliado.url_afiliado
@@ -318,17 +372,24 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
         analise = analisar_sinais_oferta(pub.oferta)
         pub.estado = EstadoPublicacao.EM_REVISAO
         pub.preco_referencia = diag.ultima_observacao.preco
+        _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
         pub.motivo_selecao = analise.motivo_selecao
         pub.texto_mensagem = montar_mensagem_oferta(
             pub.oferta,
             pub.link_afiliado,
             analise=analise,
+            calculo_cupom=diag.calculo_cupom,
+            agora=instante,
             placeholder_link=PLACEHOLDER_LINK,
         )
         pub.save(
             update_fields=[
                 "estado",
                 "preco_referencia",
+                "cupom",
+                "preco_final",
+                "desconto_cupom",
+                "codigo_cupom_aplicado",
                 "motivo_selecao",
                 "link_afiliado",
                 "texto_mensagem",
@@ -345,7 +406,7 @@ def aprovar_publicacao(publicacao: Publicacao, *, texto_mensagem=None, agora=Non
     with transaction.atomic():
         pub = (
             Publicacao.objects.select_for_update()
-            .select_related("oferta", "canal", "busca_origem", "link_afiliado")
+            .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
             .get(pk=publicacao.pk)
         )
         if pub.estado == EstadoPublicacao.PUBLICADA:
@@ -358,6 +419,7 @@ def aprovar_publicacao(publicacao: Publicacao, *, texto_mensagem=None, agora=Non
                 raise ValidationError(list(diag.bloqueios))
             if diag.ultima_observacao is not None:
                 pub.preco_referencia = diag.ultima_observacao.preco
+                _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
             pub.motivo_republicacao = diag.motivo_republicacao
             pub.estado = EstadoPublicacao.APROVADA
             pub.full_clean()
@@ -379,7 +441,7 @@ def publicar_manualmente(
     with transaction.atomic():
         pub = (
             Publicacao.objects.select_for_update()
-            .select_related("oferta", "canal", "busca_origem", "link_afiliado")
+            .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
             .get(pk=publicacao.pk)
         )
         if pub.estado == EstadoPublicacao.PUBLICADA:
@@ -416,7 +478,7 @@ def publicar_no_telegram(
     with transaction.atomic(durable=True):
         pub = (
             Publicacao.objects.select_for_update()
-            .select_related("oferta", "canal", "busca_origem", "link_afiliado")
+            .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
             .get(pk=publicacao.pk)
         )
         if pub.estado in {EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA} or pub.id_mensagem_externa:
@@ -557,7 +619,7 @@ def liberar_reenvio_apos_incerteza(publicacao: Publicacao, *, agora=None) -> Pub
     with transaction.atomic():
         pub = (
             Publicacao.objects.select_for_update()
-            .select_related("oferta", "canal", "busca_origem", "link_afiliado")
+            .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
             .get(pk=publicacao.pk)
         )
         if pub.estado != EstadoPublicacao.ENVIO_INCERTO and pub.envio_reservado_em is None:

@@ -7,7 +7,8 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.formats import number_format
 
-from .models import EstadoPublicacao, LinkAfiliado, Oferta, Plataforma, Publicacao
+from .cupons import CalculoCupom, avaliar_cupom_em_oferta, selecionar_melhor_cupom
+from .models import Cupom, EstadoPublicacao, LinkAfiliado, Oferta, Plataforma, Publicacao
 
 
 JANELA_HISTORICO_DIAS = 30
@@ -42,6 +43,8 @@ class AnaliseOferta:
 class DiagnosticoPublicacao:
     ultima_observacao: object | None
     link_ativo: LinkAfiliado | None
+    calculo_cupom: CalculoCupom | None
+    cupom_alterado: bool
     bloqueios: tuple[str, ...]
     deve_voltar_revisao: bool
     motivo_retorno_revisao: str
@@ -129,17 +132,52 @@ def analisar_sinais_oferta(oferta: Oferta) -> AnaliseOferta:
     return AnaliseOferta(atual, historico, tuple(frases), motivo)
 
 
+def resolver_cupom_oferta(
+    oferta: Oferta,
+    *,
+    observacao_atual=None,
+    cupom_forcado: Cupom | None = None,
+    cupom_preferido: Cupom | None = None,
+    agora=None,
+) -> CalculoCupom | None:
+    obs = observacao_atual or oferta.observacoes.order_by("-observado_em").first()
+    if obs is None:
+        return None
+    instante = agora or timezone.now()
+    if cupom_forcado is not None:
+        return avaliar_cupom_em_oferta(
+            cupom_forcado,
+            oferta,
+            preco_bruto=obs.preco,
+            categoria_atual=obs.categoria,
+            agora=instante,
+        )
+    return selecionar_melhor_cupom(
+        oferta,
+        preco_bruto=obs.preco,
+        categoria_atual=obs.categoria,
+        cupom_preferido=cupom_preferido,
+        agora=instante,
+    )
+
+
 def montar_mensagem_oferta(
     oferta: Oferta,
     link_afiliado: LinkAfiliado | None = None,
     *,
     analise: AnaliseOferta | None = None,
+    calculo_cupom: CalculoCupom | None = None,
+    agora=None,
     placeholder_link: str = "[vincule o link oficial de afiliado]",
 ) -> str:
     sinais = analise or analisar_sinais_oferta(oferta)
     atual = sinais.ultima_observacao
     if atual is None:
         return ""
+
+    cupom_calc = calculo_cupom
+    if cupom_calc is None:
+        cupom_calc = resolver_cupom_oferta(oferta, observacao_atual=atual, agora=agora)
 
     variante = oferta.variante.strip()
     sufixo_variante = f" ({variante})" if variante and variante.lower() != "padrao" else ""
@@ -149,10 +187,30 @@ def montar_mensagem_oferta(
     instante_local = timezone.localtime(atual.observado_em)
     url_saida = link_afiliado.url_afiliado if link_afiliado is not None else placeholder_link
 
-    linhas = [
-        f"Publicidade · {atual.categoria}",
-        f"{atual.titulo}{sufixo_variante} — R$ {formatar_reais(atual.preco)}.",
-    ]
+    if cupom_calc is not None and cupom_calc.aplicavel:
+        preco_base_cortado = (
+            sinais.historico.mediana_30d
+            if (
+                sinais.historico.queda_comprovada
+                and sinais.historico.mediana_30d is not None
+                and sinais.historico.mediana_30d > atual.preco
+            )
+            else atual.preco
+        )
+        linhas = [
+            f"Publicidade · {atual.categoria}",
+            (
+                f"{atual.titulo}{sufixo_variante} — "
+                f"De R$ {formatar_reais(preco_base_cortado)} por R$ {formatar_reais(cupom_calc.preco_final)}."
+            ),
+            cupom_calc.instrucao_mensagem,
+        ]
+    else:
+        linhas = [
+            f"Publicidade · {atual.categoria}",
+            f"{atual.titulo}{sufixo_variante} — R$ {formatar_reais(atual.preco)}.",
+        ]
+
     if sinais.frases_verificaveis:
         linhas.append(" ".join(sinais.frases_verificaveis))
     linhas.extend(
@@ -210,9 +268,28 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
     limite_validade = instante - timedelta(minutes=minutos_validade)
 
     ultima = oferta.observacoes.order_by("-observado_em").first()
+    calculo_cupom: CalculoCupom | None = None
+    cupom_alterado = False
     if ultima is None:
         bloqueios.append("A oferta não possui observações registradas.")
     else:
+        calculo_cupom = selecionar_melhor_cupom(
+            oferta,
+            preco_bruto=ultima.preco,
+            categoria_atual=ultima.categoria,
+            cupom_preferido=publicacao.cupom if publicacao.cupom_id else None,
+            agora=instante,
+        )
+        novo_cupom_id = calculo_cupom.cupom.pk if calculo_cupom.aplicavel and calculo_cupom.cupom else None
+        preco_final_gravado = (
+            publicacao.preco_final if publicacao.preco_final is not None else publicacao.preco_referencia
+        )
+        cupom_alterado = (
+            publicacao.cupom_id != novo_cupom_id
+            or preco_final_gravado != calculo_cupom.preco_final
+            or (publicacao.codigo_cupom_aplicado or "") != calculo_cupom.codigo_efetivo
+        )
+
         if ultima.observado_em > instante:
             bloqueios.append("A última observação possui data futura. Confira a data e o fuso na fonte.")
         if not ultima.disponivel:
@@ -238,12 +315,19 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
             )
         elif (
             publicacao.busca_origem_id
-            and not publicacao.busca_origem.resultados().filter(pk=oferta.pk).exists()
+            and not publicacao.busca_origem.resultados(agora=instante).filter(pk=oferta.pk).exists()
         ):
             deve_voltar = True
-            motivo_retorno = (
-                f"A oferta deixou de atender aos filtros da busca '{publicacao.busca_origem.nome}'."
-            )
+            if publicacao.cupom_id and not calculo_cupom.aplicavel and publicacao.busca_origem.preco_maximo:
+                motivo_retorno = (
+                    f"O cupom anterior perdeu validade e o preço cheio (R$ {formatar_reais(ultima.preco)}) "
+                    f"excede o limite de R$ {formatar_reais(publicacao.busca_origem.preco_maximo)} da busca "
+                    f"'{publicacao.busca_origem.nome}'."
+                )
+            else:
+                motivo_retorno = (
+                    f"A oferta deixou de atender aos filtros da busca '{publicacao.busca_origem.nome}'."
+                )
         elif ultima.observado_em < limite_validade:
             coleta_local = timezone.localtime(ultima.observado_em)
             aviso_idade = (
@@ -305,35 +389,39 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
         )
         if anterior_recente is not None:
             permitir_queda = bool(getattr(canal, "permitir_republicacao_queda", True))
-            teto_queda = (anterior_recente.preco_referencia * FATOR_QUEDA_REPUBLICACAO).quantize(
+            preco_anterior_efetivo = anterior_recente.preco_efetivo
+            preco_atual_efetivo = calculo_cupom.preco_final if calculo_cupom is not None else ultima.preco
+            teto_queda = (preco_anterior_efetivo * FATOR_QUEDA_REPUBLICACAO).quantize(
                 Decimal("0.01"), rounding=ROUND_HALF_UP
             )
             rotulo_alvo = "Anúncio já publicado" if escopo_anuncio and anterior_recente.oferta_id != oferta.pk else "Oferta já publicada"
-            if permitir_queda and ultima.preco <= teto_queda:
+            if permitir_queda and preco_atual_efetivo <= teto_queda:
                 queda_pct = int(
                     (
-                        ((anterior_recente.preco_referencia - ultima.preco) / anterior_recente.preco_referencia)
+                        ((preco_anterior_efetivo - preco_atual_efetivo) / preco_anterior_efetivo)
                         * Decimal("100")
                     ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
                 )
                 motivo_republicacao = (
                     f"Nova queda de {queda_pct}% em relação à publicação anterior de "
-                    f"R$ {formatar_reais(anterior_recente.preco_referencia)} dentro da janela de {horas_quarentena}h."
+                    f"R$ {formatar_reais(preco_anterior_efetivo)} dentro da janela de {horas_quarentena}h."
                 )
             elif not permitir_queda:
                 bloqueios.append(
                     f"{rotulo_alvo} neste canal há menos de {horas_quarentena}h "
-                    f"(R$ {formatar_reais(anterior_recente.preco_referencia)}); repetição antecipada desativada no canal."
+                    f"(R$ {formatar_reais(preco_anterior_efetivo)}); repetição antecipada desativada no canal."
                 )
             else:
                 bloqueios.append(
                     f"{rotulo_alvo} neste canal há menos de {horas_quarentena}h "
-                    f"(R$ {formatar_reais(anterior_recente.preco_referencia)}) sem nova queda mínima de 10%."
+                    f"(R$ {formatar_reais(preco_anterior_efetivo)}) sem nova queda mínima de 10%."
                 )
 
     return DiagnosticoPublicacao(
         ultima_observacao=ultima,
         link_ativo=link_ativo,
+        calculo_cupom=calculo_cupom,
+        cupom_alterado=cupom_alterado,
         bloqueios=tuple(bloqueios),
         deve_voltar_revisao=deve_voltar,
         motivo_retorno_revisao=motivo_retorno,

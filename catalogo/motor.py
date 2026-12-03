@@ -366,17 +366,24 @@ def _resolver_slot_fila(
 def _alerta_vencimento_previsto(pub: Publicacao, horario_previsto: datetime | None) -> str:
     if horario_previsto is None:
         return ""
+    avisos: list[str] = []
     ultima = pub.oferta.observacoes.order_by("-observado_em").first()
-    if ultima is None:
-        return ""
-    vence_em = ultima.observado_em + timedelta(minutes=obter_minutos_validade_observacao())
-    if horario_previsto > vence_em:
-        local_vence = timezone.localtime(vence_em)
-        return (
-            f"Atenção: a conferência de preço vencerá em {local_vence:%d/%m/%Y às %H:%M}, "
-            "antes do horário previsto de envio."
-        )
-    return ""
+    if ultima is not None:
+        vence_em = ultima.observado_em + timedelta(minutes=obter_minutos_validade_observacao())
+        if horario_previsto > vence_em:
+            local_vence = timezone.localtime(vence_em)
+            avisos.append(
+                f"Atenção: a conferência de preço vencerá em {local_vence:%d/%m/%Y às %H:%M}, "
+                "antes do horário previsto de envio."
+            )
+    if pub.cupom_id and pub.cupom and pub.cupom.valido_ate is not None:
+        if horario_previsto > pub.cupom.valido_ate:
+            local_cupom = timezone.localtime(pub.cupom.valido_ate)
+            avisos.append(
+                f"Atenção: o cupom {pub.cupom.codigo or pub.cupom.nome} vencerá em "
+                f"{local_cupom:%d/%m/%Y às %H:%M} (antes do envio previsto; será recalculado sem cupom)."
+            )
+    return " ".join(avisos)
 
 
 def _validar_instante_motor(agora: datetime | None) -> datetime:
@@ -414,7 +421,7 @@ def abastecer_fila_pelas_buscas(
         ]
         if not canais:
             continue
-        candidatos = list(busca.resultados()[:50])
+        candidatos = list(busca.resultados(agora=instante)[:50])
         if not candidatos:
             continue
 
@@ -497,7 +504,7 @@ def planejar_fila_motor(
         filtro &= Q(canal_id=canal_id)
 
     aprovadas = list(
-        Publicacao.objects.select_related("oferta", "canal", "busca_origem", "link_afiliado")
+        Publicacao.objects.select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
         .annotate(ordem_fila=Coalesce("agendada_para", "criada_em"))
         .filter(filtro)
         .order_by("ordem_fila", "pk")
@@ -739,7 +746,7 @@ def _despachar_publicacao_telegram_com_lock(
         }
         pub = (
             Publicacao.objects.select_for_update()
-            .select_related("oferta", "canal", "busca_origem", "link_afiliado")
+            .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
             .get(pk=publicacao_id)
         )
         canal = canais_travados.get(pub.canal_id, pub.canal)

@@ -24,6 +24,22 @@
               (mediana diária R$ {{ analise_oferta.historico.mediana_30d|floatformat:"2" }}{% if not analise_oferta.historico.queda_comprovada %}, mínimo de 7 dias distintos para anunciar queda histórica{% endif %})
             {% endif %}
           </p>
+          {% if diagnostico.calculo_cupom and diagnostico.calculo_cupom.aplicavel %}
+            <p>
+              <strong>Cupom elegível agora:</strong>
+              {{ diagnostico.calculo_cupom.cupom.nome }}
+              {% if diagnostico.calculo_cupom.codigo_efetivo %}(<code>{{ diagnostico.calculo_cupom.codigo_efetivo }}</code>){% endif %}
+              → <strong>R$ {{ diagnostico.calculo_cupom.preco_final|floatformat:"2" }}</strong>
+              (economia de R$ {{ diagnostico.calculo_cupom.desconto_reais|floatformat:"2" }})
+              {% if diagnostico.calculo_cupom.cupom.valido_ate %}
+                · válido até {{ diagnostico.calculo_cupom.cupom.valido_ate|date:"d/m/Y H:i" }}
+              {% endif %}
+            </p>
+          {% elif publicacao_obj.cupom_id and diagnostico.cupom_alterado %}
+            <p class="help" style="color: #b55b00;">
+              <strong>Cupom anterior vencido/inelegível:</strong> no envio ou regeração, o motor removerá o código inválido e anunciará o preço cheio conferido (R$ {{ analise_oferta.ultima_observacao.preco|floatformat:"2" }}).
+            </p>
+          {% endif %}
         {% endif %}
 
         {% if em_incerteza %}

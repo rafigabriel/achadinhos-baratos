@@ -16,7 +16,7 @@
       <li>Plataforma: {{ busca.get_plataforma_display|default:"Todas" }}</li>
       {% if busca.categoria %}<li>Categoria: {{ busca.categoria }}</li>{% endif %}
       {% if busca.termo %}<li>Termo no título: {{ busca.termo }}</li>{% endif %}
-      {% if busca.preco_maximo %}<li>Preço máximo: R$ {{ busca.preco_maximo|floatformat:"2" }}</li>{% endif %}
+      {% if busca.preco_maximo %}<li>Preço máximo: R$ {{ busca.preco_maximo|floatformat:"2" }}{% if busca.considerar_cupom_no_preco_maximo %} (considerando cupons vigentes){% endif %}</li>{% endif %}
       {% if busca.posicao_maxima %}<li>Posição máxima: {{ busca.posicao_maxima }}</li>{% endif %}
       {% if busca.subida_minima %}<li>Ganho mínimo de posições: {{ busca.subida_minima }}</li>{% endif %}
       {% if busca.apenas_disponiveis %}<li>Apenas ofertas disponíveis</li>{% endif %}
@@ -31,7 +31,7 @@
       <thead>
         <tr>
           <th scope="col">Oferta</th><th scope="col">Plataforma</th><th scope="col">Variante</th>
-          <th scope="col">Preço</th><th scope="col">Ranking</th><th scope="col">Ganho de posições</th>
+          <th scope="col">Preço</th><th scope="col">Com cupom</th><th scope="col">Ranking</th><th scope="col">Ganho de posições</th>
           <th scope="col">Elegível</th><th scope="col">Disponível</th><th scope="col">Última coleta</th>
           {% if pode_ver_links or pode_vincular_link %}<th scope="col">Link oficial</th>{% endif %}
           {% if pode_adicionar_publicacao or pode_editar_publicacao %}<th scope="col">Curadoria</th>{% endif %}
@@ -42,7 +42,16 @@
           <tr>
             <td><a href="{% url 'admin:catalogo_oferta_change' oferta.pk %}">{{ oferta.titulo }}</a></td>
             <td>{{ oferta.get_plataforma_display }}</td><td>{{ oferta.variante|default:"—" }}</td>
-            <td>R$ {{ oferta.preco_atual|floatformat:"2" }}</td><td>{{ oferta.posicao_atual|default_if_none:"—" }}</td>
+            <td>R$ {{ oferta.preco_atual|floatformat:"2" }}</td>
+            <td>
+              {% if oferta.calculo_cupom_previa and oferta.calculo_cupom_previa.aplicavel %}
+                <strong>R$ {{ oferta.calculo_cupom_previa.preco_final|floatformat:"2" }}</strong>
+                {% if oferta.calculo_cupom_previa.codigo_efetivo %}({{ oferta.calculo_cupom_previa.codigo_efetivo }}){% endif %}
+              {% else %}
+                —
+              {% endif %}
+            </td>
+            <td>{{ oferta.posicao_atual|default_if_none:"—" }}</td>
             <td>{{ oferta.subida|default_if_none:"—" }}</td><td>{{ oferta.elegivel_atual|yesno:"Sim,Não,Desconhecida" }}</td>
             <td>{{ oferta.disponivel_atual|yesno:"Sim,Não,Desconhecida" }}</td><td>{{ oferta.ultima_coleta|date:"d/m/Y H:i" }}</td>
             {% if pode_ver_links or pode_vincular_link %}

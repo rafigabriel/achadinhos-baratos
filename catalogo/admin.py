@@ -12,10 +12,12 @@ from django.utils.html import format_html
 
 from .admin_coleta import ExecucaoColetaAdmin
 from .admin_motor import ConfiguracaoMotorAdmin, ExecucaoMotorAdmin
+from .cupons import selecionar_melhor_cupom
 from .curadoria import analisar_sinais_oferta, diagnosticar_publicacao
 from .forms import (
     BuscaSalvaForm,
     CanalDestinoForm,
+    CupomForm,
     LinkAfiliadoForm,
     ObservacaoAssistidaForm,
     PublicacaoCriacaoForm,
@@ -26,6 +28,7 @@ from .models import (
     CanalDestino,
     ConfiguracaoMotor,
     ContaAfiliado,
+    Cupom,
     EstadoPublicacao,
     ExecucaoColeta,
     ExecucaoMotor,
@@ -35,6 +38,7 @@ from .models import (
     OrigemLink,
     Publicacao,
     TipoCanal,
+    TipoDescontoCupom,
 )
 from .motor import prever_publicacao_no_motor
 from .servicos import (
@@ -416,6 +420,94 @@ class LinkAfiliadoAdmin(admin.ModelAdmin):
                     ultima.save(update_fields=["elegivel"])
 
 
+@admin.register(Cupom)
+class CupomAdmin(admin.ModelAdmin):
+    form = CupomForm
+    list_display = (
+        "nome",
+        "codigo",
+        "plataforma",
+        "resumo_beneficio",
+        "pedido_minimo_formatado",
+        "escopo",
+        "valido_ate",
+        "ativo",
+    )
+    list_filter = (
+        "plataforma",
+        "ativo",
+        "tipo_desconto",
+        "escopo",
+        "somente_pix",
+        "somente_primeira_compra",
+    )
+    search_fields = ("nome", "codigo", "categoria", "anuncios_ids", "observacao_condicao")
+    actions = ("ativar_cupons", "desativar_cupons")
+    fieldsets = (
+        (
+            "Identificação e benefício",
+            {
+                "fields": (
+                    "nome",
+                    "codigo",
+                    "plataforma",
+                    "tipo_desconto",
+                    "valor_desconto",
+                    "teto_desconto",
+                    "pedido_minimo",
+                    "ativo",
+                )
+            },
+        ),
+        (
+            "Abrangência e condições",
+            {
+                "fields": (
+                    "escopo",
+                    "categoria",
+                    "anuncios_ids",
+                    "somente_pix",
+                    "somente_primeira_compra",
+                    "observacao_condicao",
+                )
+            },
+        ),
+        (
+            "Vigência",
+            {
+                "fields": (
+                    "valido_de",
+                    "valido_ate",
+                    "criado_em",
+                )
+            },
+        ),
+    )
+
+    @admin.display(description="Benefício")
+    def resumo_beneficio(self, obj):
+        if obj.tipo_desconto == TipoDescontoCupom.PERCENTUAL:
+            base = f"{number_format(obj.valor_desconto, decimal_pos=0)}%"
+            if obj.teto_desconto is not None:
+                return f"{base} (teto R$ {number_format(obj.teto_desconto, decimal_pos=2)})"
+            return base
+        return f"R$ {number_format(obj.valor_desconto, decimal_pos=2)}"
+
+    @admin.display(description="Pedido mín. (R$)", ordering="pedido_minimo")
+    def pedido_minimo_formatado(self, obj):
+        return number_format(obj.pedido_minimo, decimal_pos=2)
+
+    @admin.action(description="Ativar cupons selecionados")
+    def ativar_cupons(self, request, queryset):
+        total = queryset.update(ativo=True)
+        self.message_user(request, f"{total} cupom(ns) ativado(s).", level=messages.SUCCESS)
+
+    @admin.action(description="Desativar cupons selecionados")
+    def desativar_cupons(self, request, queryset):
+        total = queryset.update(ativo=False)
+        self.message_user(request, f"{total} cupom(ns) desativado(s).", level=messages.INFO)
+
+
 @admin.register(BuscaSalva)
 class BuscaSalvaAdmin(admin.ModelAdmin):
     form = BuscaSalvaForm
@@ -482,6 +574,15 @@ class BuscaSalvaAdmin(admin.ModelAdmin):
         pub_admin = self.admin_site.get_model_admin(Publicacao)
         resultados = busca.resultados()
         pagina = Paginator(resultados, 50).get_page(request.GET.get("pagina"))
+        for oferta in pagina.object_list:
+            if oferta.preco_atual is not None:
+                oferta.calculo_cupom_previa = selecionar_melhor_cupom(
+                    oferta,
+                    preco_bruto=oferta.preco_atual,
+                    categoria_atual=oferta.categoria,
+                )
+            else:
+                oferta.calculo_cupom_previa = None
         return TemplateResponse(
             request,
             "admin/catalogo/buscasalva/previa.html",
@@ -544,15 +645,17 @@ class PublicacaoAdmin(admin.ModelAdmin):
         "canal",
         "estado",
         "preco_formatado",
+        "cupom_resumo",
         "tem_link",
         "publicada_em",
         "criada_em",
     )
     list_filter = ("estado", "canal", "oferta__plataforma", "busca_origem")
-    list_select_related = ("oferta", "canal", "link_afiliado", "busca_origem")
+    list_select_related = ("oferta", "canal", "link_afiliado", "busca_origem", "cupom")
     search_fields = (
         "oferta__titulo",
         "oferta__anuncio_id",
+        "codigo_cupom_aplicado",
         "motivo_selecao",
         "texto_mensagem",
         "id_mensagem_externa",
@@ -578,7 +681,21 @@ class PublicacaoAdmin(admin.ModelAdmin):
 
     @admin.display(description="Preço (R$)", ordering="preco_referencia")
     def preco_formatado(self, obj):
+        efetivo = obj.preco_efetivo
+        if efetivo < obj.preco_referencia:
+            return (
+                f"{number_format(efetivo, decimal_pos=2)} "
+                f"(de {number_format(obj.preco_referencia, decimal_pos=2)})"
+            )
         return number_format(obj.preco_referencia, decimal_pos=2)
+
+    @admin.display(description="Cupom")
+    def cupom_resumo(self, obj):
+        if obj.codigo_cupom_aplicado:
+            return obj.codigo_cupom_aplicado
+        if obj.cupom_id and obj.desconto_cupom > 0:
+            return obj.cupom.nome
+        return "—"
 
     @admin.display(description="Link oficial", boolean=True)
     def tem_link(self, obj):
@@ -597,6 +714,9 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 "canal",
                 "estado",
                 "preco_referencia",
+                "preco_final",
+                "cupom",
+                "codigo_cupom_aplicado",
                 "link_afiliado",
                 "envio_reservado_em",
                 "tentativa_envio_em",
@@ -612,6 +732,9 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 "canal",
                 "estado",
                 "preco_referencia",
+                "preco_final",
+                "cupom",
+                "codigo_cupom_aplicado",
                 "link_afiliado",
                 "motivo_selecao",
                 "motivo_republicacao",
@@ -626,6 +749,9 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "canal",
             "estado",
             "preco_referencia",
+            "preco_final",
+            "cupom",
+            "codigo_cupom_aplicado",
             "link_afiliado",
             "motivo_selecao",
             "motivo_republicacao",
@@ -650,6 +776,9 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "canal",
             "estado",
             "preco_referencia",
+            "preco_final",
+            "cupom",
+            "codigo_cupom_aplicado",
             "link_afiliado",
             "motivo_selecao",
             "motivo_republicacao",

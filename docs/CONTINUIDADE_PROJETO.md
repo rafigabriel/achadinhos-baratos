@@ -59,16 +59,14 @@ O projeto está em Django 5.2 + Python 3.13 + SQLite (`transaction_mode="IMMEDIA
 
 ---
 
-## 3. Onde paramos exatamente (Ponto de Retomada na Etapa 3)
+## 3. Onde estamos agora (Etapa 3 Concluída · Entrando nas Etapas 5 e 6)
 
-1. **Telegram criado para teste:**
-   - Grupo/canal público de laboratório já criado: **`@achadinhos_teste_maju`** (`CanalDestino` ID `2` no `achadinhos.sqlite3`, nome `Telegram Teste Maju`).
-   - Bot já criado no `@BotFather` (o usuário possui o token privado).
-2. **O que aconteceu no disparo de teste no PC anterior:**
-   - Ao rodar `manage.py rodar_motor --executar --uma-vez --canal 2`, a máquina anterior (com restrição de rede/firewall corporativo sobre o executável `python.exe` para os IPs `149.154.166.110` do Telegram) deu `TimeoutError` no `sock.connect` antes de enviar dados.
-   - A trava de segurança funcionou perfeitamente: ocultou o token e reteve a **`Publicação #3`** em estado `envio_incerto`.
-   - **No computador novo (rede doméstica sem bloqueio corporativo)**, basta destravar a `Publicação #3`, reaprovar e rodar o comando para concluir o envio ao vivo no `@achadinhos_teste_maju`!
-3. **Inscrições externas pendentes (aguardando resposta das plataformas):**
+1. **Etapa 3 concluída com sucesso ao vivo no Telegram (`@BeneBenito`):**
+   - Disparo real executado pelo motor (`rodar_motor --executar --uma-vez --canal 1`), gravando `message_id = 3` na `Publicação #1` com o link `https://meli.la/24pK9UL`.
+   - Segundo ciclo consecutivo confirmou a trava anti-repetição de 72h (`abastecidas=0, enviadas=0`).
+   - Edição ao vivo via `encerrar_publicacao(..., atualizar_telegram=True)` confirmada no grupo com `[OFERTA ENCERRADA]` no topo da mensagem.
+   - Política para **WhatsApp** consolidada: nunca usar o número pessoal em automação não oficial; manter cópia assistida até conectar chip pré-pago exclusivo em ponte local (ex.: Evolution API / WAHA) respeitando o mesmo piso rígido de `60s` + variação do motor.
+2. **Inscrições externas pendentes (aguardando resposta das plataformas):**
    - **Mercado Livre DevCenter:** formulário enviado (com Redirect URL no GitHub Pages `https://rafigabriel.github.io/achadinhos-baratos/`).
    - **Shopee Open API (Affiliates):** inscrição enviada e em análise.
    - **Repositório GitHub:** `https://github.com/rafigabriel/achadinhos-baratos.git`.

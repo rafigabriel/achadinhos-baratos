@@ -32,6 +32,16 @@ A edição direta de observações passadas permanece bloqueada no painel: impor
 4. Se a última observação da oferta veio de coleta automática com elegibilidade em aberto (`elegivel` desconhecido), marque **Confirmar elegibilidade para comissão na última observação** após validar que o portal gerou o link comissionado.
 5. O sistema valida se o link pertence a um domínio oficial de afiliado da mesma loja, impede colar por engano a URL crua do anúncio ou reaproveitar o link de outro anúncio, e mantém um único link ativo por combinação de **oferta + canal**. Para trocar o link ativo de um canal, marque **Substituir link ativo anterior deste canal**.
 
+## Cadastrar cupons inteligentes (recálculo automático no envio)
+
+1. Abra **Cupons** e clique em **Adicionar**.
+2. Informe a **Identificação**, o **Código do cupom** (ex.: `CASA20`, normalizado em maiúsculas), a **Plataforma**, o **Tipo de desconto** (`Percentual (%)` com **Teto máximo** opcional ou `Valor fixo (R$)`) e o **Pedido mínimo**.
+3. Escolha a **Abrangência**:
+   - **Toda a loja / plataforma**;
+   - **Categoria específica** (ex.: `Casa e cozinha`); ou
+   - **Lista de IDs de anúncios** (cole os códigos `MLB...` ou `SH-...` separados por vírgula ou linha).
+4. Se necessário, marque **Exclusivo para pagamento no Pix** (exibido junto ao cupom na mensagem) ou **Exclusivo para 1ª compra** (nunca abatido do preço principal anunciado ao grupo). Preencha **Válido até** para que o motor omita o cupom automaticamente assim que vencer — recalculando o preço cheio antes do envio e retendo em revisão se estourar o teto da busca.
+
 ## Criar e usar uma busca salva (manual ou reposição automática da fila)
 
 1. Abra **Buscas salvas** e clique em **Adicionar**. Dê um nome que identifique a regra, como **Cozinha até R$ 100**, escolha um **Canal de destino padrão** e, se quiser alimentar vários grupos com a mesma busca, selecione também **Outros canais/grupos de destino**.

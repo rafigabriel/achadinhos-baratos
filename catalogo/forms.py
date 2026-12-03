@@ -6,18 +6,20 @@ from django import forms
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
+from .cupons import selecionar_melhor_cupom
 from .curadoria import analisar_sinais_oferta, montar_mensagem_oferta
 from .models import (
     DIAS_SEMANA_OPCOES,
     BuscaSalva,
     CanalDestino,
+    Cupom,
     EstadoPublicacao,
     LinkAfiliado,
     Oferta,
     Plataforma,
     Publicacao,
 )
-from .servicos import PLACEHOLDER_LINK, registrar_observacao
+from .servicos import PLACEHOLDER_LINK, _aplicar_calculo_cupom_em_publicacao, registrar_observacao
 
 
 FORMATOS_DATA_HORA = [
@@ -321,15 +323,23 @@ class PublicacaoCriacaoForm(forms.ModelForm):
                     "A oferta precisa ter ao menos uma observação antes de entrar na curadoria.",
                 )
             else:
+                obs_atual = analise.ultima_observacao
                 link_ativo = oferta.links_afiliado.filter(canal=canal, ativo=True).first()
+                calculo = selecionar_melhor_cupom(
+                    oferta,
+                    preco_bruto=obs_atual.preco,
+                    categoria_atual=obs_atual.categoria,
+                )
                 self.instance.estado = EstadoPublicacao.EM_REVISAO
-                self.instance.preco_referencia = analise.ultima_observacao.preco
+                self.instance.preco_referencia = obs_atual.preco
+                _aplicar_calculo_cupom_em_publicacao(self.instance, calculo)
                 self.instance.motivo_selecao = analise.motivo_selecao
                 self.instance.link_afiliado = link_ativo
                 self.instance.texto_mensagem = montar_mensagem_oferta(
                     oferta,
                     link_ativo,
                     analise=analise,
+                    calculo_cupom=calculo,
                     placeholder_link=PLACEHOLDER_LINK,
                 )
         if not self.errors:
@@ -439,4 +449,14 @@ class PublicacaoEdicaoForm(forms.ModelForm):
         widgets = {
             "texto_mensagem": forms.Textarea(attrs={"rows": 8, "cols": 80}),
             "motivo_decisao": forms.TextInput(attrs={"size": 80}),
+        }
+
+
+class CupomForm(forms.ModelForm):
+    class Meta:
+        model = Cupom
+        fields = "__all__"
+        widgets = {
+            "anuncios_ids": forms.Textarea(attrs={"rows": 4, "cols": 70}),
+            "observacao_condicao": forms.TextInput(attrs={"size": 60}),
         }

@@ -43,6 +43,17 @@ class OrigemLink(models.TextChoices):
     API_OFICIAL = "api_oficial", "API oficial"
 
 
+class TipoDescontoCupom(models.TextChoices):
+    PERCENTUAL = "percentual", "Percentual (%)"
+    FIXO = "fixo", "Valor fixo (R$)"
+
+
+class EscopoCupom(models.TextChoices):
+    PLATAFORMA = "plataforma", "Toda a loja / plataforma"
+    CATEGORIA = "categoria", "Categoria específica"
+    LISTA_ANUNCIOS = "lista_anuncios", "Lista de IDs de anúncios"
+
+
 class EstadoPublicacao(models.TextChoices):
     EM_REVISAO = "em_revisao", "Em revisão"
     APROVADA = "aprovada", "Aprovada"
@@ -564,6 +575,190 @@ class LinkAfiliado(models.Model):
         return f"{self.oferta.titulo} → {self.canal.nome}"
 
 
+class Cupom(models.Model):
+    nome = models.CharField(
+        "identificação do cupom",
+        max_length=160,
+        help_text="Ex.: Esquenta 20% Casa ou Cupom R$ 15 Shopee.",
+    )
+    codigo = models.CharField(
+        "código do cupom",
+        max_length=60,
+        blank=True,
+        help_text="Código digitável no checkout (ex.: CASA20). Deixe em branco apenas se for cupom resgatável sem código.",
+    )
+    plataforma = models.CharField(max_length=20, choices=Plataforma.choices)
+    tipo_desconto = models.CharField(
+        "tipo de desconto",
+        max_length=16,
+        choices=TipoDescontoCupom.choices,
+        default=TipoDescontoCupom.PERCENTUAL,
+    )
+    valor_desconto = models.DecimalField(
+        "valor do desconto (% ou R$)",
+        max_digits=12,
+        decimal_places=2,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Informe a porcentagem (ex.: 20 para 20%) ou o abatimento em reais (ex.: 15.00).",
+    )
+    teto_desconto = models.DecimalField(
+        "teto máximo de desconto (R$)",
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+        help_text="Opcional para cupons percentuais (ex.: 20% limitado a R$ 10,00).",
+    )
+    pedido_minimo = models.DecimalField(
+        "pedido mínimo (R$)",
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+        help_text="Valor mínimo do produto para liberar o cupom (0,00 = sem mínimo).",
+    )
+    escopo = models.CharField(
+        "abrangência",
+        max_length=20,
+        choices=EscopoCupom.choices,
+        default=EscopoCupom.PLATAFORMA,
+    )
+    categoria = models.CharField(
+        "categoria elegível",
+        max_length=160,
+        blank=True,
+        help_text="Obrigatória quando a abrangência for 'Categoria específica'.",
+    )
+    anuncios_ids = models.TextField(
+        "lista de IDs de anúncios elegíveis",
+        blank=True,
+        help_text="Separados por vírgula ou quebra de linha (ex.: MLB7891075750, SH-123).",
+    )
+    somente_pix = models.BooleanField("exclusivo para pagamento no Pix", default=False)
+    somente_primeira_compra = models.BooleanField(
+        "exclusivo para 1ª compra (não abatido automaticamente do preço principal)",
+        default=False,
+        help_text="Cupons restritos à 1ª compra não reduzem o preço principal anunciado a todo o grupo.",
+    )
+    observacao_condicao = models.CharField(
+        "condição adicional curta",
+        max_length=160,
+        blank=True,
+        help_text="Opcional (ex.: no App, resgate no anúncio).",
+    )
+    valido_de = models.DateTimeField("válido a partir de", null=True, blank=True)
+    valido_ate = models.DateTimeField(
+        "válido até",
+        null=True,
+        blank=True,
+        help_text="Ao passar deste horário, o motor omite o código e recalcula o preço cheio antes do envio.",
+    )
+    ativo = models.BooleanField(default=True)
+    criado_em = models.DateTimeField("criado em", default=timezone.now)
+
+    class Meta:
+        verbose_name = "cupom"
+        verbose_name_plural = "cupons"
+        ordering = ["-ativo", "-criado_em", "-pk"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(valor_desconto__gt=0),
+                name="cupom_valor_desconto_positivo",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(pedido_minimo__gte=0),
+                name="cupom_pedido_minimo_nao_negativo",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(teto_desconto__isnull=True) | models.Q(teto_desconto__gt=0),
+                name="cupom_teto_positivo_quando_informado",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    ~models.Q(tipo_desconto="percentual")
+                    | models.Q(valor_desconto__lt=Decimal("100.00"))
+                ),
+                name="cupom_percentual_menor_que_cem",
+            ),
+        ]
+
+    def anuncios_conjunto(self) -> set[str]:
+        bruto = (self.anuncios_ids or "").strip()
+        if not bruto:
+            return set()
+        itens = set()
+        for linha in bruto.replace(";", ",").splitlines():
+            for parte in linha.split(","):
+                limpo = parte.strip().upper()
+                if limpo:
+                    itens.add(limpo)
+        return itens
+
+    def vigente_em(self, instante) -> bool:
+        if not self.ativo:
+            return False
+        if self.valido_de is not None and instante < self.valido_de:
+            return False
+        if self.valido_ate is not None and instante > self.valido_ate:
+            return False
+        return True
+
+    def clean(self):
+        super().clean()
+        for campo in ("nome", "categoria", "observacao_condicao", "anuncios_ids"):
+            valor = getattr(self, campo, None)
+            if isinstance(valor, str):
+                setattr(self, campo, valor.strip())
+        if isinstance(self.codigo, str):
+            self.codigo = self.codigo.strip().upper()
+
+        erros = {}
+        if not self.nome:
+            erros["nome"] = "Informe uma identificação para o cupom."
+        if not self.codigo and not self.observacao_condicao:
+            erros["codigo"] = (
+                "Informe o código do cupom ou descreva na condição adicional como ativá-lo (ex.: resgate no anúncio)."
+            )
+        if (
+            self.tipo_desconto == TipoDescontoCupom.PERCENTUAL
+            and self.valor_desconto is not None
+            and self.valor_desconto >= Decimal("100.00")
+        ):
+            erros["valor_desconto"] = "O desconto percentual deve ser menor que 100%."
+        if self.escopo == EscopoCupom.CATEGORIA and not self.categoria:
+            erros["categoria"] = "Informe o nome da categoria elegível para este cupom."
+        if self.escopo == EscopoCupom.LISTA_ANUNCIOS and not self.anuncios_conjunto():
+            erros["anuncios_ids"] = "Informe ao menos um ID de anúncio elegível."
+        for campo_data in ("valido_de", "valido_ate", "criado_em"):
+            dt = getattr(self, campo_data, None)
+            if dt is not None and not is_aware(dt):
+                erros[campo_data] = "Informe data e hora com fuso horário."
+        if (
+            self.valido_de is not None
+            and self.valido_ate is not None
+            and is_aware(self.valido_de)
+            and is_aware(self.valido_ate)
+            and self.valido_ate <= self.valido_de
+        ):
+            erros["valido_ate"] = "O horário final de validade deve ser posterior ao início."
+        if erros:
+            raise ValidationError(erros)
+
+    def save(self, *args, **kwargs):
+        if isinstance(self.codigo, str):
+            self.codigo = self.codigo.strip().upper()
+        for campo in ("nome", "categoria", "observacao_condicao", "anuncios_ids"):
+            valor = getattr(self, campo, None)
+            if isinstance(valor, str):
+                setattr(self, campo, valor.strip())
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        ident = self.codigo or "Sem código"
+        return f"{self.nome} [{ident}] ({self.get_plataforma_display()})"
+
+
 class BuscaSalva(models.Model):
     nome = models.CharField(max_length=160, unique=True)
     plataforma = models.CharField(max_length=20, choices=Plataforma.choices, blank=True)
@@ -572,6 +767,11 @@ class BuscaSalva(models.Model):
     preco_maximo = models.DecimalField(
         "preço máximo (R$)", max_digits=12, decimal_places=2, null=True, blank=True,
         validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    considerar_cupom_no_preco_maximo = models.BooleanField(
+        "aceitar oferta que atinge o preço máximo com cupom vigente",
+        default=True,
+        help_text="Quando marcado, uma oferta acima do teto nominal entra na busca se um cupom válido reduzir o preço final até o limite (e será bloqueada no envio caso o cupom vença antes).",
     )
     posicao_maxima = models.PositiveIntegerField(
         "posição máxima", null=True, blank=True, validators=[MinValueValidator(1)],
@@ -636,13 +836,12 @@ class BuscaSalva(models.Model):
         if erros:
             raise ValidationError(erros)
 
-    def resultados(self):
+    def resultados(self, *, agora=None):
         criterios = {"ultima_coleta__isnull": False}
         for consulta, valor in (
             ("plataforma", self.plataforma),
             ("categoria__iexact", self.categoria),
             ("titulo__icontains", self.termo),
-            ("preco_atual__lte", self.preco_maximo),
             ("posicao_atual__lte", self.posicao_maxima),
             ("subida__gte", self.subida_minima),
         ):
@@ -652,12 +851,44 @@ class BuscaSalva(models.Model):
             criterios["disponivel_atual"] = True
         if self.apenas_elegiveis:
             criterios["elegivel_atual"] = True
-        return (
+
+        qs = (
             Oferta.objects.com_ultima_observacao()
             .com_status_link(self.canal_destino)
             .filter(**criterios)
             .order_by("preco_atual", "pk")
         )
+        if self.preco_maximo is None:
+            return qs
+        if not self.considerar_cupom_no_preco_maximo:
+            return qs.filter(preco_atual__lte=self.preco_maximo)
+
+        instante = agora or timezone.now()
+        existe_cupom_ativo = Cupom.objects.filter(ativo=True).exists()
+        if not existe_cupom_ativo:
+            return qs.filter(preco_atual__lte=self.preco_maximo)
+
+        from .cupons import selecionar_melhor_cupom
+
+        ids_aprovados: list[int] = []
+        for candidata in qs:
+            if candidata.preco_atual is None:
+                continue
+            if candidata.preco_atual <= self.preco_maximo:
+                ids_aprovados.append(candidata.pk)
+                continue
+            calculo = selecionar_melhor_cupom(
+                candidata,
+                preco_bruto=candidata.preco_atual,
+                categoria_atual=candidata.categoria,
+                agora=instante,
+            )
+            if calculo.aplicavel and calculo.preco_final <= self.preco_maximo:
+                ids_aprovados.append(candidata.pk)
+
+        if not ids_aprovados:
+            return qs.none()
+        return qs.filter(pk__in=ids_aprovados).order_by("preco_atual", "pk")
 
     def __str__(self):
         return self.nome
@@ -687,6 +918,14 @@ class Publicacao(models.Model):
         related_name="publicacoes",
         verbose_name="link de afiliado",
     )
+    cupom = models.ForeignKey(
+        Cupom,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="publicacoes",
+        verbose_name="cupom aplicado",
+    )
     estado = models.CharField(
         max_length=20,
         choices=EstadoPublicacao.choices,
@@ -697,6 +936,26 @@ class Publicacao(models.Model):
         max_digits=12,
         decimal_places=2,
         validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    preco_final = models.DecimalField(
+        "preço final com cupom (R$)",
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    desconto_cupom = models.DecimalField(
+        "abatimento do cupom (R$)",
+        max_digits=12,
+        decimal_places=2,
+        default=Decimal("0.00"),
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    codigo_cupom_aplicado = models.CharField(
+        "código de cupom anunciado",
+        max_length=60,
+        blank=True,
     )
     motivo_selecao = models.CharField("motivo verificável", max_length=500, blank=True)
     motivo_republicacao = models.CharField(
@@ -755,11 +1014,24 @@ class Publicacao(models.Model):
                 condition=models.Q(preco_referencia__gt=0),
                 name="publicacao_preco_positivo",
             ),
+            models.CheckConstraint(
+                condition=models.Q(preco_final__isnull=True) | models.Q(preco_final__gt=0),
+                name="publicacao_preco_final_positivo",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(desconto_cupom__gte=0),
+                name="publicacao_desconto_cupom_nao_negativo",
+            ),
         ]
+
+    @property
+    def preco_efetivo(self) -> Decimal:
+        return self.preco_final if self.preco_final is not None else self.preco_referencia
 
     def clean(self):
         super().clean()
         for campo in (
+            "codigo_cupom_aplicado",
             "motivo_selecao",
             "motivo_republicacao",
             "motivo_decisao",
@@ -770,6 +1042,8 @@ class Publicacao(models.Model):
             valor = getattr(self, campo, None)
             if isinstance(valor, str):
                 setattr(self, campo, valor.strip())
+        if isinstance(self.codigo_cupom_aplicado, str):
+            self.codigo_cupom_aplicado = self.codigo_cupom_aplicado.upper()
 
         erros = {}
         if self.criada_em is None or not is_aware(self.criada_em):
@@ -788,6 +1062,10 @@ class Publicacao(models.Model):
         if self.oferta_id and self.canal_id:
             if not self.canal.aceita_plataforma(self.oferta.plataforma):
                 erros["canal"] = "Este canal não está habilitado para a plataforma da oferta."
+
+        if self.cupom_id and self.oferta_id:
+            if self.cupom.plataforma != self.oferta.plataforma:
+                erros["cupom"] = "O cupom selecionado pertence a outra plataforma."
 
         if self.link_afiliado_id:
             if self.oferta_id and self.link_afiliado.oferta_id != self.oferta_id:
