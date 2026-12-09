@@ -41,6 +41,7 @@ class TipoCanal(models.TextChoices):
 class OrigemLink(models.TextChoices):
     PORTAL_MANUAL = "portal_manual", "Portal oficial (entrada assistida)"
     API_OFICIAL = "api_oficial", "API oficial"
+    EXTENSAO_CHROME = "extensao_chrome", "Extensão Chrome (1 clique)"
 
 
 class TipoDescontoCupom(models.TextChoices):

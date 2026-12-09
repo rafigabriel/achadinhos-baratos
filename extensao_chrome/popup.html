@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>Achadinhos 24h · 1-Clique</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header class="hdr">
+    <div class="hdr-brand">
+      <img src="icons/icon48.png" alt="" class="hdr-logo">
+      <div>
+        <div class="hdr-title">Achadinhos 24h</div>
+        <div id="status-conexao" class="status-pill status-warn">Conectando ao motor...</div>
+      </div>
+    </div>
+    <button type="button" id="btn-toggle-cfg" class="icon-btn" title="Configurar servidor e token">⚙️</button>
+  </header>
+
+  <!-- Configuração local (URL + Token .env) -->
+  <section id="painel-cfg" class="cfg-box hidden">
+    <label class="fld">
+      URL do Motor Local
+      <input type="url" id="cfg-url" value="http://127.0.0.1:8000" placeholder="http://127.0.0.1:8000">
+    </label>
+    <label class="fld">
+      Token Local (<code>ACHADINHOS_EXTENSAO_TOKEN</code> do <code>.env</code>)
+      <input type="password" id="cfg-token" placeholder="Mesmo valor definido no .env">
+    </label>
+    <div class="row-actions">
+      <button type="button" id="btn-salvar-cfg" class="btn btn-blue">Salvar e Testar Conexão</button>
+    </div>
+  </section>
+
+  <!-- Abas -->
+  <nav class="tabs">
+    <button type="button" class="tab-btn active" data-tab="aba-oferta">📦 Capturar Oferta</button>
+    <button type="button" class="tab-btn" data-tab="aba-cupom">🎟️ Cupom Avulso</button>
+  </nav>
+
+  <!-- Aba 1: Capturar Oferta -->
+  <main id="aba-oferta" class="tab-pane">
+    <div id="resumo-pagina" class="page-banner">
+      <img id="preview-foto" src="" alt="" class="thumb hidden">
+      <div class="page-meta">
+        <span id="badge-plataforma" class="plat-badge">Detectando aba...</span>
+        <span id="dica-cupom-pagina" class="hint-pill hidden"></span>
+        <div id="id-detectado" class="id-line"></div>
+      </div>
+      <button type="button" id="btn-reler" class="btn-mini" title="Reler dados da aba atual">↻</button>
+    </div>
+
+    <form id="form-oferta" class="form-stack">
+      <label class="fld">
+        Título do Produto *
+        <input type="text" id="of-titulo" required placeholder="Título do anúncio">
+      </label>
+
+      <div class="grid-2">
+        <label class="fld">
+          Preço Atual (R$) *
+          <input type="text" id="of-preco" required placeholder="28,99">
+        </label>
+        <label class="fld">
+          Categoria
+          <input type="text" id="of-categoria" placeholder="Casa e cozinha">
+        </label>
+      </div>
+
+      <label class="fld">
+        <span>Link de Afiliado (<code>meli.la</code> / <code>s.shopee.com.br</code>)</span>
+        <div class="input-action">
+          <input type="url" id="of-link-afiliado" placeholder="https://meli.la/... ou https://s.shopee.com.br/...">
+          <button type="button" id="btn-colar-link" class="btn-mini">📋 Colar</button>
+        </div>
+        <small id="dica-shopee-auto" class="field-hint hidden">
+          ✨ Shopee Open API ativa: deixe em branco para gerar <code>s.shopee.com.br</code> automático por canal!
+        </small>
+      </label>
+
+      <details class="sub-box">
+        <summary>🏷️ Cupom nesta oferta (opcional)</summary>
+        <div class="form-stack inner-stack">
+          <div class="grid-2">
+            <label class="fld">
+              Código (vazio = no anúncio)
+              <input type="text" id="of-cupom-codigo" placeholder="CASA20">
+            </label>
+            <label class="fld">
+              Tipo
+              <select id="of-cupom-tipo">
+                <option value="percentual">Percentual (%)</option>
+                <option value="fixo">Valor fixo (R$)</option>
+              </select>
+            </label>
+          </div>
+          <div class="grid-3">
+            <label class="fld">
+              Valor
+              <input type="text" id="of-cupom-valor" placeholder="20">
+            </label>
+            <label class="fld">
+              Teto R$
+              <input type="text" id="of-cupom-teto" placeholder="15">
+            </label>
+            <label class="fld">
+              Validade (h)
+              <input type="number" id="of-cupom-horas" min="1" max="720" placeholder="24">
+            </label>
+          </div>
+          <label class="chk-line">
+            <input type="checkbox" id="of-cupom-pix"> Exclusivo no Pix
+          </label>
+        </div>
+      </details>
+
+      <details class="sub-box">
+        <summary>🔗 URL Original e Foto (ajustar se necessário)</summary>
+        <div class="form-stack inner-stack">
+          <label class="fld">
+            URL Original do Produto *
+            <input type="url" id="of-url" required placeholder="https://...">
+          </label>
+          <label class="fld">
+            URL da Foto (HTTPS)
+            <input type="url" id="of-imagem" placeholder="https://...">
+          </label>
+        </div>
+      </details>
+
+      <div class="fld">
+        <span>Canais de Destino</span>
+        <div id="lista-canais" class="canais-box">
+          <span class="muted-txt">Conecte ao motor para listar seus canais.</span>
+        </div>
+      </div>
+
+      <div class="cta-row">
+        <button type="submit" id="btn-aprovar" class="btn btn-green btn-main">⚡ Capturar e Aprovar</button>
+        <button type="button" id="btn-revisao" class="btn btn-sec">📝 Revisão</button>
+      </div>
+    </form>
+  </main>
+
+  <!-- Aba 2: Importar Cupom Avulso -->
+  <section id="aba-cupom" class="tab-pane hidden">
+    <form id="form-cupom" class="form-stack">
+      <div class="grid-2">
+        <label class="fld">
+          Plataforma *
+          <select id="cp-plataforma">
+            <option value="mercado_livre">Mercado Livre</option>
+            <option value="shopee">Shopee</option>
+          </select>
+        </label>
+        <label class="fld">
+          Código do Cupom *
+          <input type="text" id="cp-codigo" required placeholder="MELI15">
+        </label>
+      </div>
+
+      <div class="grid-2">
+        <label class="fld">
+          Tipo *
+          <select id="cp-tipo">
+            <option value="percentual">Percentual (%)</option>
+            <option value="fixo">Valor fixo (R$)</option>
+          </select>
+        </label>
+        <label class="fld">
+          Desconto (% ou R$) *
+          <input type="text" id="cp-valor" required placeholder="15">
+        </label>
+      </div>
+
+      <div class="grid-3">
+        <label class="fld">
+          Teto (R$)
+          <input type="text" id="cp-teto" placeholder="20,00">
+        </label>
+        <label class="fld">
+          Mínimo (R$)
+          <input type="text" id="cp-minimo" placeholder="99,00">
+        </label>
+        <label class="fld">
+          Validade (h)
+          <input type="number" id="cp-horas" min="1" max="720" placeholder="24">
+        </label>
+      </div>
+
+      <label class="fld">
+        Abrangência
+        <select id="cp-escopo">
+          <option value="plataforma">Toda a plataforma</option>
+          <option value="categoria">Categoria específica</option>
+        </select>
+      </label>
+
+      <label class="fld hidden" id="wrap-cp-categoria">
+        Nome da Categoria
+        <input type="text" id="cp-categoria" placeholder="Casa e cozinha">
+      </label>
+
+      <label class="chk-line">
+        <input type="checkbox" id="cp-pix"> Exclusivo para pagamento no Pix
+      </label>
+
+      <button type="submit" class="btn btn-blue btn-main">💾 Salvar Cupom no Estoque</button>
+    </form>
+  </section>
+
+  <!-- Resultado / Feedback -->
+  <footer id="caixa-resultado" class="result-box hidden"></footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

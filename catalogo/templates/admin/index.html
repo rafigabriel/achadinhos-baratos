@@ -1,0 +1,14 @@
+{% extends "admin/index.html" %}
+{% block content %}
+<div style="margin-bottom:16px;padding:12px 14px;border-radius:8px;border:1px solid var(--hairline-color, #ddd);background:var(--darkened-bg, #f8fafc);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+  <div>
+    <strong>Atalhos Operacionais (Etapa 7):</strong>
+    <span style="opacity:0.8;font-size:0.9rem;">Controle rápido pelo celular e Radar Top 20 do Mercado Livre.</span>
+  </div>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;">
+    <a href="{% url 'painel_controle_mobile' %}" class="button" style="padding:7px 12px;text-decoration:none;">📱 Controle Mobile</a>
+    <a href="{% url 'radar_mercado_livre' %}" class="button" style="padding:7px 12px;text-decoration:none;">📡 Radar Top 20 ML</a>
+  </div>
+</div>
+{{ block.super }}
+{% endblock %}

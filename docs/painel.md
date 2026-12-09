@@ -69,6 +69,17 @@ A edição direta de observações passadas permanece bloqueada no painel: impor
 1. Ao revisar ou aprovar uma publicação, você pode preencher opcionalmente **Não enviar antes de** (`agendada_para`). Na tela de uma publicação **Aprovada**, o quadro de diagnóstico exibe a **Previsão no motor de horários** (se está pronta para o próximo ciclo ou retida por janela fechada, limite diário, cadência, canal manual ou pausa, além de alertar se a conferência de preço vencerá antes do horário previsto).
 2. Abra **Execuções do motor** e clique em **Simular fila agora** no canto superior direito (ou execute no terminal `python manage.py rodar_motor --simular --uma-vez`). O painel grava um registro auditável mostrando quantas publicações aprovadas foram avaliadas, qual ação ocorreria em cada uma, o motivo exato e o horário previsto na fila.
 
+## Extensão Chrome 1-Clique, Radar Top 20 ML e Controle pelo Celular (Etapa 7)
+
+1. **Token local da extensão (`.env`):** defina `ACHADINHOS_EXTENSAO_TOKEN=sua-senha-local` no arquivo `.env` da raiz.
+2. **Instalar a Extensão no Chrome / Edge / Brave:**
+   - Abra `chrome://extensions`, ative **Modo do desenvolvedor** e clique em **Carregar sem compactação**.
+   - Selecione a pasta `extensao_chrome` do projeto.
+   - Clique no ícone da extensão, toque em `⚙️`, informe o mesmo `ACHADINHOS_EXTENSAO_TOKEN` e salve.
+   - Ao abrir qualquer página de produto do **Mercado Livre** ou da **Shopee**, clique na extensão: título, preço à vista, foto e categoria são lidos automaticamente. Cole seu `meli.la` (ou deixe em branco na Shopee para o servidor emitir `s.shopee.com.br` com `Sub_id` sozinho) e clique em **Capturar e Aprovar**.
+3. **Radar Top 20 Mercado Livre (`/controle/radar-ml/`):** com `ACHADINHOS_ML_APP_ID` e `ACHADINHOS_ML_SECRET` no `.env`, o servidor gera e renova o token `client_credentials` em memória sozinho e lista os mais vendidos por categoria para você abrir no Chrome e capturar em 1 clique.
+4. **Controle Mobile no Wi-Fi (`/controle/`):** inicie o servidor ouvindo na rede local (`.\.venv\Scripts\python.exe manage.py runserver 0.0.0.0:8000`) e acesse `http://<IP-DO-PC>:8000/controle/` pelo celular para pausar/retomar o motor ou canais, capturar ofertas rapidamente, disparar agora ou encerrar ofertas publicadas no Telegram.
+
 ## Acesso de outra pessoa da equipe
 
 - **Consultar catálogo e prévia:** conceda visualização de **oferta**, **observação** e **busca salva**.

@@ -1,12 +1,14 @@
-"""Coleta de anúncios a partir do ranking oficial brasileiro do Mercado Livre."""
+"""Coleta de anúncios e Radar Top 20 a partir do ranking oficial brasileiro do Mercado Livre."""
 
 import json
+import os
 import re
+import time
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
@@ -27,6 +29,111 @@ class CandidatoIncompleto(Exception):
 class SemRedirecionamento(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None  # Authorization deve permanecer exclusivamente no host da API.
+
+
+_CACHE_TOKEN_ML: dict[str, tuple[str, float]] = {}
+
+CATEGORIAS_RADAR_ML: tuple[tuple[str, str], ...] = (
+    ("MLB1574", "Casa, Móveis e Decoração"),
+    ("MLB5726", "Eletrodomésticos"),
+    ("MLB1051", "Celulares e Telefones"),
+    ("MLB1648", "Informática"),
+    ("MLB1000", "Eletrônicos, Áudio e Vídeo"),
+    ("MLB1246", "Beleza e Cuidado Pessoal"),
+    ("MLB1276", "Esportes e Fitness"),
+    ("MLB1430", "Calçados, Roupas e Bolsas"),
+    ("MLB1132", "Brinquedos e Hobbies"),
+    ("MLB263532", "Ferramentas"),
+)
+
+
+def limpar_cache_token_ml() -> None:
+    _CACHE_TOKEN_ML.clear()
+
+
+def obter_token_ml_automatico(
+    *,
+    app_id: str | None = None,
+    secret: str | None = None,
+    access_token_fixo: str | None = None,
+    forcar_renovacao: bool = False,
+    transporte_oauth=None,
+) -> str:
+    """Obtém e guarda em memória um access_token via client_credentials (APP_ID + SECRET), sem login manual."""
+    id_ef = (os.environ.get("ACHADINHOS_ML_APP_ID", "") if app_id is None else app_id).strip()
+    sec_ef = (os.environ.get("ACHADINHOS_ML_SECRET", "") if secret is None else secret).strip()
+    fixo_ef = (
+        os.environ.get("ACHADINHOS_ML_ACCESS_TOKEN", "")
+        if access_token_fixo is None
+        else access_token_fixo
+    ).strip()
+
+    if id_ef and sec_ef:
+        agora_mono = time.monotonic()
+        em_cache = _CACHE_TOKEN_ML.get(id_ef)
+        if not forcar_renovacao and em_cache and em_cache[1] > agora_mono:
+            return em_cache[0]
+
+        if transporte_oauth is not None:
+            dados = transporte_oauth(id_ef, sec_ef)
+        else:
+            corpo = urlencode(
+                {
+                    "grant_type": "client_credentials",
+                    "client_id": id_ef,
+                    "client_secret": sec_ef,
+                }
+            ).encode("utf-8")
+            req = Request(
+                "https://api.mercadolibre.com/oauth/token",
+                data=corpo,
+                method="POST",
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+            )
+            cliente = build_opener(SemRedirecionamento())
+            try:
+                with cliente.open(req, timeout=12) as resp:
+                    bruto = resp.read(200_000)
+            except HTTPError as erro:
+                erro.close()
+                if fixo_ef:
+                    return fixo_ef
+                raise ErroColeta(
+                    f"Falha ao gerar token automático do Mercado Livre (HTTP {erro.code}). Confira ACHADINHOS_ML_APP_ID e ACHADINHOS_ML_SECRET."
+                ) from None
+            except (OSError, URLError, HTTPException):
+                if fixo_ef:
+                    return fixo_ef
+                raise ErroColeta("Falha de conexão ao solicitar token automático ao Mercado Livre.") from None
+
+            try:
+                dados = json.loads(bruto)
+            except (UnicodeError, ValueError):
+                raise ErroColeta("Resposta JSON inválida ao solicitar token do Mercado Livre.") from None
+
+        token_novo = str((dados or {}).get("access_token") or "").strip()
+        if not token_novo:
+            if fixo_ef:
+                return fixo_ef
+            raise ErroColeta("O Mercado Livre não retornou access_token para as credenciais informadas.")
+
+        try:
+            expira_seg = int((dados or {}).get("expires_in") or 21600)
+        except (TypeError, ValueError):
+            expira_seg = 21600
+        ttl = max(60, expira_seg - 300)
+        _CACHE_TOKEN_ML[id_ef] = (token_novo, time.monotonic() + ttl)
+        return token_novo
+
+    if fixo_ef:
+        return fixo_ef
+
+    raise ErroColeta(
+        "Configure ACHADINHOS_ML_APP_ID e ACHADINHOS_ML_SECRET (ou ACHADINHOS_ML_ACCESS_TOKEN) no arquivo .env."
+    )
 
 
 def _transporte_http(token):
@@ -270,3 +377,213 @@ def coletar_categoria(categoria_id, *, token, observado_em, limite=20, transport
             resultado.ignorados.append(f"{referencia}: {erro}.")
     resultado.registros = list(unicos.values())
     return resultado
+
+
+@dataclass(frozen=True)
+class ItemRadarML:
+    posicao: int
+    tipo: str
+    identificador: str
+    titulo: str
+    url: str
+    imagem_url: str = ""
+    dominio_catalogo: str = ""
+    preco: Decimal | None = None
+    detalhe_restrito: bool = False
+
+
+@dataclass
+class ResultadoRadarML:
+    categoria_id: str
+    itens: list[ItemRadarML] = field(default_factory=list)
+    avisos: list[str] = field(default_factory=list)
+
+
+def _https_imagem_ml(url: str) -> str:
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    limpa = url.strip()
+    if limpa.startswith("http://"):
+        limpa = "https://" + limpa[7:]
+    try:
+        partes = urlsplit(limpa)
+        host = (partes.hostname or "").lower()
+    except ValueError:
+        return ""
+    if partes.scheme != "https" or not (
+        host.endswith(".mlstatic.com") or host == "mlstatic.com"
+    ):
+        return ""
+    return limpa
+
+
+def consultar_radar_top20_ml(
+    categoria_id: str,
+    *,
+    token: str | None = None,
+    limite: int = 20,
+    transporte=None,
+) -> ResultadoRadarML:
+    """Lista o Top 20 mais vendidos de uma categoria MLB para abrir no Chrome e capturar em 1 clique."""
+    if not _id_mlb(categoria_id) or type(limite) is not int or not 1 <= limite <= 20:
+        raise ErroColeta("Informe uma categoria MLB válida (ex.: MLB1574) e limite entre 1 e 20.")
+
+    if transporte is not None:
+        consultar = transporte
+    else:
+        credencial = token.strip() if isinstance(token, str) and token.strip() else obter_token_ml_automatico()
+        consultar = _transporte_http(credencial)
+
+    ranking = consultar(f"/highlights/MLB/category/{categoria_id}")
+    consulta = ranking.get("query_data")
+    lista = ranking.get("content")
+    if (
+        not isinstance(consulta, dict)
+        or consulta.get("id") != categoria_id
+        or consulta.get("highlight_type") != "BEST_SELLER"
+        or not isinstance(lista, list)
+    ):
+        raise ErroColeta("Resposta de ranking incompatível com a categoria consultada.")
+
+    radar = ResultadoRadarML(categoria_id=categoria_id)
+    for indice, candidato in enumerate(lista[:limite], 1):
+        if not isinstance(candidato, dict):
+            continue
+        tipo = str(candidato.get("type") or "").strip().upper()
+        ident = str(candidato.get("id") or "").strip().upper()
+        if tipo not in {"PRODUCT", "ITEM", "USER_PRODUCT"} or not _id_mlb(
+            ident, usuario=(tipo == "USER_PRODUCT")
+        ):
+            radar.avisos.append(f"Posição #{indice}: candidato {tipo or '?'} inválido ignorado.")
+            continue
+        pos = candidato.get("position")
+        posicao = pos if type(pos) is int and 1 <= pos <= 20 else indice
+
+        if tipo == "PRODUCT":
+            url_padrao = f"https://www.mercadolivre.com.br/p/{ident}"
+            try:
+                prod = consultar(f"/products/{ident}")
+                titulo = str(prod.get("name") or "").strip() or f"Produto de Catálogo #{posicao} ({ident})"
+                permalink = str(prod.get("permalink") or "").strip()
+                try:
+                    url_final = _url_produto(permalink) if permalink else url_padrao
+                except CandidatoIncompleto:
+                    url_final = url_padrao
+                fotos = prod.get("pictures")
+                img = ""
+                if isinstance(fotos, list) and fotos and isinstance(fotos[0], dict):
+                    img = _https_imagem_ml(str(fotos[0].get("url") or ""))
+                dominio = str(prod.get("domain_id") or "").strip()
+                preco_bb: Decimal | None = None
+                vencedor = prod.get("buy_box_winner")
+                if isinstance(vencedor, dict) and vencedor.get("price") is not None:
+                    try:
+                        p = Decimal(str(vencedor["price"])).quantize(Decimal("0.01"))
+                        if p > 0:
+                            preco_bb = p
+                    except InvalidOperation:
+                        preco_bb = None
+                radar.itens.append(
+                    ItemRadarML(
+                        posicao=posicao,
+                        tipo=tipo,
+                        identificador=ident,
+                        titulo=titulo[:300],
+                        url=url_final,
+                        imagem_url=img,
+                        dominio_catalogo=dominio,
+                        preco=preco_bb,
+                        detalhe_restrito=False,
+                    )
+                )
+            except ErroHTTP as erro:
+                if erro.codigo not in {403, 404, 410}:
+                    raise
+                radar.itens.append(
+                    ItemRadarML(
+                        posicao=posicao,
+                        tipo=tipo,
+                        identificador=ident,
+                        titulo=f"Produto Mais Vendido #{posicao} ({ident})",
+                        url=url_padrao,
+                        detalhe_restrito=True,
+                    )
+                )
+        elif tipo == "ITEM":
+            url_padrao = f"https://produto.mercadolivre.com.br/MLB-{ident[3:]}"
+            try:
+                item = consultar(f"/items/{ident}")
+                titulo = str(item.get("title") or "").strip() or f"Anúncio #{posicao} ({ident})"
+                permalink = str(item.get("permalink") or "").strip()
+                try:
+                    url_final = _url_produto(permalink) if permalink else url_padrao
+                except CandidatoIncompleto:
+                    url_final = url_padrao
+                img = _https_imagem_ml(str(item.get("secure_thumbnail") or item.get("thumbnail") or ""))
+                fotos = item.get("pictures")
+                if isinstance(fotos, list) and fotos and isinstance(fotos[0], dict):
+                    img = _https_imagem_ml(str(fotos[0].get("secure_url") or fotos[0].get("url") or "")) or img
+                preco_it: Decimal | None = None
+                if item.get("price") is not None:
+                    try:
+                        p = Decimal(str(item["price"])).quantize(Decimal("0.01"))
+                        if p > 0:
+                            preco_it = p
+                    except InvalidOperation:
+                        preco_it = None
+                radar.itens.append(
+                    ItemRadarML(
+                        posicao=posicao,
+                        tipo=tipo,
+                        identificador=ident,
+                        titulo=titulo[:300],
+                        url=url_final,
+                        imagem_url=img,
+                        preco=preco_it,
+                        detalhe_restrito=False,
+                    )
+                )
+            except ErroHTTP as erro:
+                if erro.codigo not in {403, 404, 410}:
+                    raise
+                radar.itens.append(
+                    ItemRadarML(
+                        posicao=posicao,
+                        tipo=tipo,
+                        identificador=ident,
+                        titulo=f"Anúncio Mais Vendido #{posicao} ({ident} · abra no Chrome p/ ver preço)",
+                        url=url_padrao,
+                        detalhe_restrito=True,
+                    )
+                )
+        else:  # USER_PRODUCT
+            url_padrao = f"https://www.mercadolivre.com.br/up/{ident}"
+            try:
+                up = consultar(f"/user-products/{ident}")
+                titulo = str(up.get("name") or "").strip() or f"Produto #{posicao} ({ident})"
+                radar.itens.append(
+                    ItemRadarML(
+                        posicao=posicao,
+                        tipo=tipo,
+                        identificador=ident,
+                        titulo=titulo[:300],
+                        url=url_padrao,
+                        dominio_catalogo=str(up.get("domain_id") or "").strip(),
+                        detalhe_restrito=False,
+                    )
+                )
+            except ErroHTTP as erro:
+                if erro.codigo not in {403, 404, 410}:
+                    raise
+                radar.itens.append(
+                    ItemRadarML(
+                        posicao=posicao,
+                        tipo=tipo,
+                        identificador=ident,
+                        titulo=f"Mais Vendido #{posicao} ({ident} · abra no Chrome p/ capturar)",
+                        url=url_padrao,
+                        detalhe_restrito=True,
+                    )
+                )
+
+    return radar

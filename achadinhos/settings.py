@@ -1,7 +1,9 @@
 """Configuração de desenvolvimento para operação local em um único computador."""
 
+import ipaddress
 import os
 import secrets
+import socket
 from pathlib import Path
 
 from achadinhos.env import carregar_dotenv
@@ -10,7 +12,28 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 carregar_dotenv(BASE_DIR / ".env")
 SECRET_KEY = os.environ.get("ACHADINHOS_SECRET_KEY") or secrets.token_urlsafe(64)
 DEBUG = True
-ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]
+
+
+def _montar_allowed_hosts() -> list[str]:
+    hosts = ["localhost", "127.0.0.1", "[::1]"]
+    extras_env = os.environ.get("ACHADINHOS_ALLOWED_HOSTS", "")
+    for item in extras_env.split(","):
+        limpo = item.strip()
+        if limpo and limpo not in hosts:
+            hosts.append(limpo)
+    # Permite acesso ao painel /controle/ pelo celular no Wi-Fi local (IPs privados da placa de rede)
+    try:
+        _, _, ips_locais = socket.gethostbyname_ex(socket.gethostname())
+        for ip_str in ips_locais:
+            ip_obj = ipaddress.ip_address(ip_str)
+            if (ip_obj.is_private or ip_obj.is_loopback) and ip_str not in hosts:
+                hosts.append(ip_str)
+    except OSError:
+        pass
+    return hosts
+
+
+ALLOWED_HOSTS = _montar_allowed_hosts()
 
 INSTALLED_APPS = [
     "django.contrib.admin",

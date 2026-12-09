@@ -9,7 +9,7 @@ from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from .conectores.mercado_livre import ErroColeta, coletar_categoria
+from .conectores.mercado_livre import ErroColeta, coletar_categoria, obter_token_ml_automatico
 from .conectores.shopee import (
     ErroShopee,
     buscar_ofertas_shopee,
@@ -73,9 +73,13 @@ def executar_coleta(*, categoria_id, coleta_id, limite=5, simular=False, token=N
             ).update(estado=ExecucaoColeta.Estado.PENDENTE, erro="")
 
     try:
-        credencial = (os.environ.get("ACHADINHOS_ML_ACCESS_TOKEN", "") if token is None else token).strip()
+        credencial = (
+            obter_token_ml_automatico()
+            if token is None
+            else (token.strip() if isinstance(token, str) else "")
+        )
         if not credencial:
-            raise ErroColeta("Configure o token na variável ACHADINHOS_ML_ACCESS_TOKEN.")
+            raise ErroColeta("Informe o token de acesso à API do Mercado Livre.")
         observado_em = timezone.now()
         lote = coletar_categoria(categoria_id, token=credencial, observado_em=observado_em, limite=limite)
         with transaction.atomic():

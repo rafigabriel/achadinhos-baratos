@@ -1,0 +1,551 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Controle Mobile · Achadinhos 24h</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --card-border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --green: #10b981;
+      --green-bg: rgba(16, 185, 129, 0.15);
+      --amber: #f59e0b;
+      --amber-bg: rgba(245, 158, 11, 0.16);
+      --red: #ef4444;
+      --red-bg: rgba(239, 68, 68, 0.16);
+      --blue: #3b82f6;
+      --blue-bg: rgba(59, 130, 246, 0.16);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding-bottom: 40px;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 23, 42, 0.94);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--card-border);
+      padding: 12px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .topbar-title {
+      font-weight: 700;
+      font-size: 1.05rem;
+      letter-spacing: -0.01em;
+    }
+    .nav-links {
+      display: flex;
+      gap: 8px;
+    }
+    .nav-links a {
+      color: var(--text);
+      text-decoration: none;
+      font-size: 0.84rem;
+      font-weight: 600;
+      padding: 6px 11px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--card-border);
+    }
+    .nav-links a.active {
+      background: var(--blue);
+      border-color: var(--blue);
+    }
+    .wrap {
+      max-width: 760px;
+      margin: 0 auto;
+      padding: 14px 14px 0;
+    }
+    .alert {
+      padding: 11px 14px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-size: 0.9rem;
+      font-weight: 500;
+      border: 1px solid var(--card-border);
+      background: var(--card);
+    }
+    .alert.success { border-color: var(--green); background: var(--green-bg); color: #a7f3d0; }
+    .alert.warning { border-color: var(--amber); background: var(--amber-bg); color: #fde68a; }
+    .alert.error { border-color: var(--red); background: var(--red-bg); color: #fecaca; }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      border-radius: 14px;
+      padding: 14px;
+      margin-bottom: 14px;
+    }
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+      letter-spacing: 0.02em;
+    }
+    .badge-ok { background: var(--green-bg); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.35); }
+    .badge-warn { background: var(--amber-bg); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.35); }
+    .badge-err { background: var(--red-bg); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.35); }
+    .badge-info { background: var(--blue-bg); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.35); }
+
+    .btn {
+      appearance: none;
+      border: 1px solid var(--card-border);
+      background: #334155;
+      color: var(--text);
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 9px 14px;
+      border-radius: 10px;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    .btn-sm { padding: 7px 11px; font-size: 0.82rem; border-radius: 8px; }
+    .btn-green { background: var(--green); border-color: var(--green); color: #052e16; }
+    .btn-amber { background: var(--amber); border-color: var(--amber); color: #451a03; }
+    .btn-red { background: var(--red-bg); border-color: var(--red); color: #fecaca; }
+    .btn-blue { background: var(--blue); border-color: var(--blue); color: #fff; }
+
+    .meta { color: var(--muted); font-size: 0.83rem; margin-top: 6px; }
+    .section-label {
+      font-size: 0.82rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      font-weight: 700;
+      margin: 16px 0 8px;
+    }
+    .grid-canais {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 10px;
+    }
+    .stats-strip {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+      font-size: 0.83rem;
+      color: var(--muted);
+    }
+    .stats-strip strong { color: var(--text); }
+
+    details.capture-box > summary {
+      cursor: pointer;
+      font-weight: 700;
+      font-size: 0.96rem;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    details.capture-box > summary::-webkit-details-marker { display: none; }
+    .form-grid {
+      display: grid;
+      gap: 10px;
+      margin-top: 12px;
+    }
+    .form-row-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    label.fld {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    input[type="text"], input[type="url"], select {
+      width: 100%;
+      padding: 10px 11px;
+      border-radius: 9px;
+      border: 1px solid var(--card-border);
+      background: #0f172a;
+      color: var(--text);
+      font-size: 0.94rem;
+    }
+    .tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 4px;
+      margin-bottom: 12px;
+    }
+    .tabs a {
+      text-decoration: none;
+      color: var(--muted);
+      background: var(--card);
+      border: 1px solid var(--card-border);
+      padding: 8px 12px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .tabs a.active {
+      color: #fff;
+      background: var(--blue);
+      border-color: var(--blue);
+    }
+    .pub-header {
+      display: flex;
+      gap: 11px;
+      align-items: flex-start;
+    }
+    .pub-thumb {
+      width: 58px;
+      height: 58px;
+      border-radius: 10px;
+      object-fit: cover;
+      background: #0f172a;
+      border: 1px solid var(--card-border);
+      flex-shrink: 0;
+    }
+    .pub-title {
+      font-weight: 650;
+      font-size: 0.95rem;
+      margin: 0 0 4px;
+      word-break: break-word;
+    }
+    .pub-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+    .pub-actions form { margin: 0; }
+    pre.msg-preview {
+      background: #0f172a;
+      border: 1px solid var(--card-border);
+      border-radius: 9px;
+      padding: 10px;
+      font-size: 0.82rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #cbd5e1;
+      margin: 8px 0 0;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">⚡ Achadinhos · Controle</div>
+    <nav class="nav-links">
+      <a href="{% url 'painel_controle_mobile' %}" class="active">Fila</a>
+      <a href="{% url 'radar_mercado_livre' %}">Radar ML</a>
+      <a href="{% url 'admin:index' %}">Admin</a>
+    </nav>
+  </header>
+
+  <main class="wrap">
+    {% if messages %}
+      {% for message in messages %}
+        <div class="alert {{ message.tags }}">{{ message }}</div>
+      {% endfor %}
+    {% endif %}
+
+    <!-- Motor Global -->
+    <section class="card">
+      <div class="row-between">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <strong>Motor 24h</strong>
+            {% if cfg.pausa_global %}
+              <span class="badge badge-warn">PAUSADO</span>
+            {% else %}
+              <span class="badge badge-ok">ATIVO</span>
+            {% endif %}
+          </div>
+          <div class="meta">
+            {% if ultima_exec %}
+              Último ciclo ({{ ultima_exec.get_modo_display }}): {{ ultima_exec.iniciada_em|date:"d/m H:i" }} ·
+              enviadas={{ ultima_exec.enviadas }}, abastecidas={{ ultima_exec.abastecidas }}
+            {% else %}
+              Nenhum ciclo registrado ainda.
+            {% endif %}
+          </div>
+        </div>
+        <form method="post" action="{% url 'acao_controle_mobile' %}">
+          {% csrf_token %}
+          <input type="hidden" name="acao" value="alternar_pausa_global">
+          <input type="hidden" name="aba" value="{{ aba }}">
+          {% if cfg.pausa_global %}
+            <button type="submit" class="btn btn-green">▶ Retomar Motor</button>
+          {% else %}
+            <button type="submit" class="btn btn-amber">⏸ Pausar Tudo</button>
+          {% endif %}
+        </form>
+      </div>
+    </section>
+
+    <!-- Captura Rápida pelo Celular -->
+    <section class="card">
+      <details class="capture-box" {% if abrir_captura %}open{% endif %}>
+        <summary>
+          <span>➕ Captura Rápida (1 toque · ML ou Shopee)</span>
+          <span class="badge badge-info">Abrir</span>
+        </summary>
+        <form method="post" action="{% url 'capturar_controle_mobile' %}" class="form-grid">
+          {% csrf_token %}
+          <label class="fld">
+            URL do Produto (Mercado Livre ou Shopee) *
+            <input type="url" name="url" required placeholder="https://produto.mercadolivre.com.br/... ou https://shopee.com.br/..." value="{{ pre_url }}">
+          </label>
+          <label class="fld">
+            Título do Produto *
+            <input type="text" name="titulo" required placeholder="Ex.: Kit 4 Potes Herméticos Bambu" value="{{ pre_titulo }}">
+          </label>
+          <div class="form-row-2">
+            <label class="fld">
+              Preço Atual (R$) *
+              <input type="text" name="preco" required inputmode="decimal" placeholder="39,90" value="{{ pre_preco }}">
+            </label>
+            <label class="fld">
+              Categoria
+              <input type="text" name="categoria" placeholder="Casa e cozinha">
+            </label>
+          </div>
+          <label class="fld">
+            Link de Afiliado (meli.la / s.shopee.com.br)
+            <input type="url" name="url_afiliado" placeholder="{% if shopee_automatica %}Opcional na Shopee (gera automático) · Obrigatório p/ aprovar ML{% else %}https://meli.la/... ou https://s.shopee.com.br/...{% endif %}">
+          </label>
+          <label class="fld">
+            URL da Foto (HTTPS opcional)
+            <input type="url" name="imagem_url" placeholder="https://...">
+          </label>
+
+          <details style="background:#0f172a;padding:10px;border-radius:10px;border:1px solid var(--card-border);">
+            <summary style="cursor:pointer;font-size:0.84rem;font-weight:600;color:var(--muted);">🏷️ Cupom opcional nesta oferta</summary>
+            <div class="form-grid" style="margin-top:10px;">
+              <div class="form-row-2">
+                <label class="fld">
+                  Código (vazio = no anúncio)
+                  <input type="text" name="cupom_codigo" placeholder="CASA20">
+                </label>
+                <label class="fld">
+                  Tipo
+                  <select name="cupom_tipo">
+                    <option value="percentual">Percentual (%)</option>
+                    <option value="fixo">Valor fixo (R$)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="form-row-2">
+                <label class="fld">
+                  Desconto (% ou R$)
+                  <input type="text" name="cupom_valor" inputmode="decimal" placeholder="20">
+                </label>
+                <label class="fld">
+                  Teto Máx (R$ opcional)
+                  <input type="text" name="cupom_teto" inputmode="decimal" placeholder="15,00">
+                </label>
+              </div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:var(--text);">
+                <input type="checkbox" name="cupom_pix" value="1"> Somente no Pix
+              </label>
+            </div>
+          </details>
+
+          <div class="form-row-2">
+            <label class="fld">
+              Destino na fila
+              <select name="modo_fila">
+                <option value="aprovar">Aprovar direto p/ envio</option>
+                <option value="revisao">Deixar em revisão</option>
+              </select>
+            </label>
+            <div style="display:flex;align-items:flex-end;">
+              <button type="submit" class="btn btn-green" style="width:100%;padding:11px;">Salvar na Fila</button>
+            </div>
+          </div>
+        </form>
+      </details>
+    </section>
+
+    <!-- Canais / Grupos -->
+    <div class="section-label">Canais Ativos</div>
+    <div class="grid-canais">
+      {% for item in canais_cards %}
+        <div class="card" style="margin-bottom:0;">
+          <div class="row-between">
+            <div>
+              <strong>{{ item.obj.nome }}</strong>
+              <div class="meta">{{ item.obj.identificador_externo|default:item.obj.get_tipo_display }}</div>
+            </div>
+            <form method="post" action="{% url 'acao_controle_mobile' %}">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="alternar_pausa_canal">
+              <input type="hidden" name="canal_id" value="{{ item.obj.pk }}">
+              <input type="hidden" name="aba" value="{{ aba }}">
+              {% if item.obj.pausado %}
+                <button type="submit" class="btn btn-sm btn-green">▶ Retomar</button>
+              {% else %}
+                <button type="submit" class="btn btn-sm">⏸ Pausar</button>
+              {% endif %}
+            </form>
+          </div>
+          <div class="stats-strip">
+            <span>Hoje: <strong>{{ item.enviadas_hoje }}/{{ item.obj.limite_diario }}</strong></span>
+            <span>Prontas: <strong>{{ item.aprovadas }}</strong></span>
+            <span>Revisão: <strong>{{ item.em_revisao }}</strong></span>
+            {% if item.envio_incerto %}
+              <span style="color:#fca5a5;">Incerto: <strong>{{ item.envio_incerto }}</strong></span>
+            {% endif %}
+          </div>
+        </div>
+      {% empty %}
+        <div class="card">Nenhum canal ativo cadastrado.</div>
+      {% endfor %}
+    </div>
+
+    <!-- Fila de Publicações -->
+    <div class="section-label">Fila de Publicações</div>
+    <div class="tabs">
+      <a href="?aba=aprovada" class="{% if aba == 'aprovada' %}active{% endif %}">
+        Prontas ({{ contagens_abas.aprovada }})
+      </a>
+      <a href="?aba=em_revisao" class="{% if aba == 'em_revisao' %}active{% endif %}">
+        Em Revisão ({{ contagens_abas.em_revisao }})
+      </a>
+      <a href="?aba=publicada" class="{% if aba == 'publicada' %}active{% endif %}">
+        Enviadas ({{ contagens_abas.publicada }})
+      </a>
+      {% if contagens_abas.envio_incerto %}
+        <a href="?aba=envio_incerto" class="{% if aba == 'envio_incerto' %}active{% endif %}">
+          ⚠️ Conferir ({{ contagens_abas.envio_incerto }})
+        </a>
+      {% endif %}
+    </div>
+
+    {% for pub in publicacoes %}
+      <article class="card">
+        <div class="pub-header">
+          {% if pub.oferta.imagem_url %}
+            <img src="{{ pub.oferta.imagem_url }}" alt="" class="pub-thumb" loading="lazy">
+          {% endif %}
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+              <span class="badge badge-info">{{ pub.oferta.get_plataforma_display }}</span>
+              <span class="badge {% if pub.estado == 'aprovada' or pub.estado == 'publicada' %}badge-ok{% elif pub.estado == 'envio_incerto' %}badge-err{% else %}badge-warn{% endif %}">
+                {{ pub.canal.nome }}
+              </span>
+              {% if pub.codigo_cupom_aplicado %}
+                <span class="badge badge-ok">🎟️ {{ pub.codigo_cupom_aplicado }}</span>
+              {% endif %}
+            </div>
+            <h3 class="pub-title">{{ pub.oferta.titulo }}</h3>
+            <div class="meta">
+              {% if pub.preco_final and pub.preco_final < pub.preco_referencia %}
+                De R$ {{ pub.preco_referencia }} por <strong style="color:#6ee7b7;">R$ {{ pub.preco_final }}</strong>
+              {% else %}
+                <strong style="color:#6ee7b7;">R$ {{ pub.preco_efetivo }}</strong>
+              {% endif %}
+              {% if pub.publicada_em %}
+                · Enviada {{ pub.publicada_em|date:"d/m H:i" }}
+              {% else %}
+                · Criada {{ pub.criada_em|date:"d/m H:i" }}
+              {% endif %}
+            </div>
+          </div>
+        </div>
+
+        {% if pub.texto_mensagem %}
+          <details style="margin-top:8px;">
+            <summary style="cursor:pointer;font-size:0.82rem;color:var(--muted);">Ver texto preparado</summary>
+            <pre class="msg-preview">{{ pub.texto_mensagem }}</pre>
+          </details>
+        {% endif %}
+
+        <div class="pub-actions">
+          {% if pub.estado == 'em_revisao' %}
+            {% if pub.link_afiliado_id %}
+              <form method="post" action="{% url 'acao_controle_mobile' %}">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="aprovar_pub">
+                <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                <input type="hidden" name="aba" value="{{ aba }}">
+                <button type="submit" class="btn btn-sm btn-green">✓ Aprovar</button>
+              </form>
+            {% endif %}
+            <form method="post" action="{% url 'acao_controle_mobile' %}">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="descartar_pub">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="aba" value="{{ aba }}">
+              <button type="submit" class="btn btn-sm btn-red">✕ Descartar</button>
+            </form>
+          {% elif pub.estado == 'aprovada' %}
+            {% if pub.canal.tipo == 'telegram' %}
+              <form method="post" action="{% url 'acao_controle_mobile' %}">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="disparar_agora">
+                <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                <input type="hidden" name="aba" value="{{ aba }}">
+                <button type="submit" class="btn btn-sm btn-blue">🚀 Disparar Agora</button>
+              </form>
+            {% endif %}
+            <form method="post" action="{% url 'acao_controle_mobile' %}">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="voltar_revisao">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="aba" value="{{ aba }}">
+              <button type="submit" class="btn btn-sm">↩ Revisão</button>
+            </form>
+            <form method="post" action="{% url 'acao_controle_mobile' %}">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="descartar_pub">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="aba" value="{{ aba }}">
+              <button type="submit" class="btn btn-sm btn-red">✕ Descartar</button>
+            </form>
+          {% elif pub.estado == 'publicada' %}
+            <form method="post" action="{% url 'acao_controle_mobile' %}">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="encerrar_pub">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="aba" value="{{ aba }}">
+              <button type="submit" class="btn btn-sm btn-red">🛑 Encerrar Oferta</button>
+            </form>
+          {% endif %}
+          <a href="{% url 'admin:catalogo_publicacao_change' pub.pk %}" class="btn btn-sm">Editar no Admin</a>
+        </div>
+      </article>
+    {% empty %}
+      <div class="card" style="text-align:center;color:var(--muted);padding:26px;">
+        Nenhuma publicação nesta aba no momento.
+      </div>
+    {% endfor %}
+  </main>
+</body>
+</html>
