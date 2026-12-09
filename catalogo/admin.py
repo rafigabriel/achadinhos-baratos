@@ -4,7 +4,7 @@ from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import Http404, HttpResponseNotAllowed, HttpResponseRedirect
+from django.http import Http404, HttpResponse, HttpResponseNotAllowed, HttpResponseRedirect
 from django.template.response import TemplateResponse
 from django.urls import path, reverse
 from django.utils.formats import number_format
@@ -12,6 +12,7 @@ from django.utils.html import format_html
 
 from .admin_coleta import ExecucaoColetaAdmin
 from .admin_motor import ConfiguracaoMotorAdmin, ExecucaoMotorAdmin
+from .apresentacao import ErroMidiaOferta, baixar_e_preparar_foto_oferta, validar_url_imagem_segura
 from .cupons import selecionar_melhor_cupom
 from .curadoria import analisar_sinais_oferta, diagnosticar_publicacao
 from .forms import (
@@ -284,6 +285,7 @@ class CanalDestinoAdmin(admin.ModelAdmin):
                     "publico",
                     "aceita_mercado_livre",
                     "aceita_shopee",
+                    "sub_id_padrao",
                     "ativo",
                 )
             },
@@ -305,6 +307,19 @@ class CanalDestinoAdmin(admin.ModelAdmin):
                     "quarentena_horas",
                     "escopo_quarentena",
                     "permitir_republicacao_queda",
+                )
+            },
+        ),
+        (
+            "Layout da mensagem, foto @canal e IA",
+            {
+                "fields": (
+                    "estilo_mensagem",
+                    "ordem_blocos",
+                    "enviar_foto",
+                    "carimbar_marca_foto",
+                    "texto_marca_foto",
+                    "usar_gancho_ia",
                 )
             },
         ),
@@ -517,12 +532,14 @@ class BuscaSalvaAdmin(admin.ModelAdmin):
         "categoria",
         "preco_maximo",
         "canal_destino",
+        "coletar_shopee_automaticamente",
         "abastecer_fila",
         "auto_aprovar",
         "ver_previa",
     )
     list_filter = (
         "plataforma",
+        "coletar_shopee_automaticamente",
         "abastecer_fila",
         "auto_aprovar",
         "apenas_disponiveis",
@@ -532,7 +549,7 @@ class BuscaSalvaAdmin(admin.ModelAdmin):
     list_select_related = ("canal_destino",)
     filter_horizontal = ("canais_extras",)
     search_fields = ("nome", "categoria", "termo")
-    readonly_fields = ("ver_previa",)
+    readonly_fields = ("ver_previa", "ultima_coleta_remota_em")
 
     def get_urls(self):
         personalizadas = [
@@ -662,6 +679,39 @@ class PublicacaoAdmin(admin.ModelAdmin):
     )
     date_hierarchy = "criada_em"
 
+    def get_urls(self):
+        personalizadas = [
+            path(
+                "<path:object_id>/foto-canal.jpg",
+                self.admin_site.admin_view(self.previa_foto_canal),
+                name="catalogo_publicacao_foto_canal",
+            ),
+        ]
+        return personalizadas + super().get_urls()
+
+    def previa_foto_canal(self, request, object_id):
+        pub = self.get_object(request, unquote(object_id))
+        if pub is None:
+            raise Http404("Publicação não encontrada.")
+        if not self.has_view_permission(request, pub):
+            raise PermissionDenied
+        ultima = pub.oferta.observacoes.order_by("-observado_em").first()
+        url_img = (ultima.imagem_url if ultima and ultima.imagem_url else "") or pub.oferta.imagem_url
+        if not validar_url_imagem_segura(url_img):
+            raise Http404("Oferta sem imagem HTTPS disponível.")
+        try:
+            jpeg_bytes = baixar_e_preparar_foto_oferta(
+                url_img,
+                marca=pub.canal.marca_efetiva_foto(),
+                aplicar_carimbo=bool(pub.canal.carimbar_marca_foto),
+            )
+        except ErroMidiaOferta as exc:
+            raise Http404(str(exc)) from None
+        resp = HttpResponse(jpeg_bytes, content_type="image/jpeg")
+        if request.GET.get("baixar") == "1":
+            resp["Content-Disposition"] = f'attachment; filename="oferta-{pub.pk}-{pub.canal.sub_id_shopee()}.jpg"'
+        return resp
+
     def lookup_allowed(self, lookup, value, request=None):
         if lookup == "oferta__id__exact":
             return True
@@ -736,6 +786,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 "cupom",
                 "codigo_cupom_aplicado",
                 "link_afiliado",
+                "gancho_criativo",
                 "motivo_selecao",
                 "motivo_republicacao",
                 "busca_origem",
@@ -753,6 +804,8 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "cupom",
             "codigo_cupom_aplicado",
             "link_afiliado",
+            "gancho_criativo",
+            "enviada_com_foto",
             "motivo_selecao",
             "motivo_republicacao",
             "busca_origem",
@@ -780,6 +833,8 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "cupom",
             "codigo_cupom_aplicado",
             "link_afiliado",
+            "gancho_criativo",
+            "enviada_com_foto",
             "motivo_selecao",
             "motivo_republicacao",
             "envio_reservado_em",
@@ -837,6 +892,11 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 obj.estado == EstadoPublicacao.ENVIO_INCERTO
                 or obj.envio_reservado_em is not None
             )
+            url_foto = (
+                (analise.ultima_observacao.imagem_url if analise.ultima_observacao else "")
+                or obj.oferta.imagem_url
+            )
+            tem_foto_elegivel = bool(validar_url_imagem_segura(url_foto))
             contexto.update(
                 {
                     "publicacao_obj": obj,
@@ -847,6 +907,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
                     "telegram_pronto": bool(
                         eh_telegram and obj.canal.identificador_externo and obter_token_telegram()
                     ),
+                    "tem_foto_elegivel": tem_foto_elegivel,
                     "pode_vincular_link": self.admin_site.get_model_admin(LinkAfiliado).has_add_permission(request),
                     "aberta_para_curadoria": (
                         not em_incerteza

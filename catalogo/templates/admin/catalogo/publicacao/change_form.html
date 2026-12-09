@@ -104,9 +104,22 @@
 
     {% if publicacao_obj.texto_mensagem %}
       <fieldset class="module aligned">
-        <h2>Mensagem pronta para WhatsApp / cópia rápida</h2>
+        <h2>Kit pronto (foto com selo {{ publicacao_obj.canal.marca_efetiva_foto }} + mensagem para WhatsApp / Telegram)</h2>
+        {% if tem_foto_elegivel %}
+          <div class="form-row">
+            <p>
+              <strong>Prévia da foto do produto{% if publicacao_obj.canal.carimbar_marca_foto %} com carimbo <code>{{ publicacao_obj.canal.marca_efetiva_foto }}</code>{% endif %}:</strong>
+            </p>
+            <p style="margin-top: 8px;">
+              <img src="{% url 'admin:catalogo_publicacao_foto_canal' publicacao_obj.pk %}" alt="Prévia da foto da oferta" style="max-width: 280px; border-radius: 8px; border: 1px solid #ccc;">
+            </p>
+            <p style="margin-top: 6px;">
+              <a class="button" href="{% url 'admin:catalogo_publicacao_foto_canal' publicacao_obj.pk %}?baixar=1">Baixar foto carimbada (.jpg)</a>
+            </p>
+          </div>
+        {% endif %}
         <div class="form-row">
-          <textarea id="mensagem-pronta-copia" rows="7" cols="80" readonly style="width: 100%; max-width: 720px;">{{ publicacao_obj.texto_mensagem }}</textarea>
+          <textarea id="mensagem-pronta-copia" rows="8" cols="80" readonly style="width: 100%; max-width: 720px;">{{ publicacao_obj.texto_mensagem }}</textarea>
           <p style="margin-top: 8px;">
             <button type="button" class="button" id="botao-copiar-mensagem">Copiar mensagem</button>
             <span id="aviso-copia-mensagem" style="margin-left: 8px;" aria-live="polite"></span>

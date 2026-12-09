@@ -4,9 +4,11 @@ import json
 import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 
 VARIAVEL_TOKEN_TELEGRAM = "ACHADINHOS_TELEGRAM_TOKEN"
+LIMITE_LEGENDA_FOTO_TELEGRAM = 1024
 
 
 class ErroTelegram(RuntimeError):
@@ -31,15 +33,13 @@ def _ocultar_segredo(texto: str, token: str) -> str:
     return texto.replace(token, "[TOKEN_OCULTO]")
 
 
-def _requisitar_api_telegram(metodo: str, carga: dict, *, token: str, cliente_http=None, timeout: int = 10) -> dict:
-    url = f"https://api.telegram.org/bot{token}/{metodo}"
-    corpo = json.dumps(carga).encode("utf-8")
-    requisicao = Request(
-        url,
-        data=corpo,
-        headers={"Content-Type": "application/json; charset=utf-8"},
-        method="POST",
-    )
+def _executar_requisicao_telegram(
+    requisicao: Request,
+    *,
+    token: str,
+    cliente_http=None,
+    timeout: int = 10,
+) -> dict:
     executor = cliente_http or urlopen
     try:
         with executor(requisicao, timeout=timeout) as resposta:
@@ -81,6 +81,62 @@ def _requisitar_api_telegram(metodo: str, carga: dict, *, token: str, cliente_ht
     return dados
 
 
+def _requisitar_api_telegram(metodo: str, carga: dict, *, token: str, cliente_http=None, timeout: int = 10) -> dict:
+    url = f"https://api.telegram.org/bot{token}/{metodo}"
+    corpo = json.dumps(carga).encode("utf-8")
+    requisicao = Request(
+        url,
+        data=corpo,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    return _executar_requisicao_telegram(
+        requisicao,
+        token=token,
+        cliente_http=cliente_http,
+        timeout=timeout,
+    )
+
+
+def _montar_multipart_foto(chat_id: str, legenda: str, foto_bytes: bytes, nome_arquivo: str = "oferta.jpg") -> tuple[bytes, str]:
+    boundary = f"----AchadinhosBoundary{uuid4().hex}"
+    linhas: list[bytes] = []
+
+    for campo, valor in (("chat_id", chat_id), ("caption", legenda)):
+        linhas.extend(
+            [
+                f"--{boundary}\r\n".encode("utf-8"),
+                f'Content-Disposition: form-data; name="{campo}"\r\n\r\n'.encode("utf-8"),
+                f"{valor}\r\n".encode("utf-8"),
+            ]
+        )
+
+    linhas.extend(
+        [
+            f"--{boundary}\r\n".encode("utf-8"),
+            f'Content-Disposition: form-data; name="photo"; filename="{nome_arquivo}"\r\n'.encode("utf-8"),
+            b"Content-Type: image/jpeg\r\n\r\n",
+            foto_bytes,
+            b"\r\n",
+            f"--{boundary}--\r\n".encode("utf-8"),
+        ]
+    )
+    return b"".join(linhas), f"multipart/form-data; boundary={boundary}"
+
+
+def identificar_bot_telegram(*, token: str, cliente_http=None) -> str:
+    """Valida a autenticação do bot e retorna seu nome de usuário."""
+    chave = token.strip()
+    if not chave:
+        raise ErroTelegramDefinitivo("Informe o token do bot do Telegram.")
+    resposta = _requisitar_api_telegram("getMe", {}, token=chave, cliente_http=cliente_http)
+    resultado = resposta.get("result")
+    usuario = resultado.get("username") if isinstance(resultado, dict) else None
+    if not isinstance(usuario, str) or not usuario:
+        raise ErroTelegramDefinitivo("O Telegram respondeu sem identificar o bot.")
+    return usuario
+
+
 def enviar_mensagem_telegram(
     *,
     chat_id: str,
@@ -116,6 +172,90 @@ def enviar_mensagem_telegram(
             "O Telegram respondeu sem informar o message_id; confira o canal antes de reenviar."
         )
     return str(message_id)
+
+
+def enviar_foto_telegram(
+    *,
+    chat_id: str,
+    foto_bytes: bytes,
+    legenda: str,
+    token: str | None = None,
+    cliente_http=None,
+    timeout: int = 15,
+) -> str:
+    chave = obter_token_telegram() if token is None else token.strip()
+    if not chave:
+        raise ErroTelegramDefinitivo(
+            f"Defina o token do bot na variável de ambiente {VARIAVEL_TOKEN_TELEGRAM} antes de publicar no Telegram."
+        )
+    destino = (chat_id or "").strip()
+    if not destino:
+        raise ErroTelegramDefinitivo(
+            "Preencha o endereço ou ID do canal (por exemplo @seu_canal) no cadastro do canal de destino."
+        )
+    texto_legenda = (legenda or "").strip()
+    if not texto_legenda:
+        raise ErroTelegramDefinitivo("A legenda da foto para o Telegram não pode estar vazia.")
+    if len(texto_legenda) > LIMITE_LEGENDA_FOTO_TELEGRAM:
+        raise ErroTelegramDefinitivo(
+            f"A legenda excede o limite de {LIMITE_LEGENDA_FOTO_TELEGRAM} caracteres do sendPhoto."
+        )
+    if not foto_bytes:
+        raise ErroTelegramDefinitivo("Os bytes da imagem para o Telegram não podem estar vazios.")
+
+    corpo, content_type = _montar_multipart_foto(destino, texto_legenda, foto_bytes)
+    url = f"https://api.telegram.org/bot{chave}/sendPhoto"
+    requisicao = Request(
+        url,
+        data=corpo,
+        headers={"Content-Type": content_type},
+        method="POST",
+    )
+    resposta = _executar_requisicao_telegram(
+        requisicao,
+        token=chave,
+        cliente_http=cliente_http,
+        timeout=timeout,
+    )
+    resultado = resposta.get("result") or {}
+    message_id = resultado.get("message_id")
+    if message_id is None:
+        raise ErroTelegramIncerto(
+            "O Telegram respondeu ao sendPhoto sem informar o message_id; confira o canal antes de reenviar."
+        )
+    return str(message_id)
+
+
+def editar_legenda_telegram(
+    *,
+    chat_id: str,
+    message_id: str,
+    legenda: str,
+    token: str | None = None,
+    cliente_http=None,
+    timeout: int = 10,
+) -> None:
+    chave = obter_token_telegram() if token is None else token.strip()
+    if not chave:
+        raise ErroTelegramDefinitivo(
+            f"Defina o token do bot na variável de ambiente {VARIAVEL_TOKEN_TELEGRAM} para atualizar mensagens."
+        )
+    destino = (chat_id or "").strip()
+    identificador = (message_id or "").strip()
+    if not destino or not identificador:
+        raise ErroTelegramDefinitivo("Canal e ID da mensagem são obrigatórios para editar no Telegram.")
+    id_convertido = int(identificador) if identificador.isdigit() else identificador
+    _requisitar_api_telegram(
+        "editMessageCaption",
+        {
+            "chat_id": destino,
+            "message_id": id_convertido,
+            "caption": (legenda or "")[:LIMITE_LEGENDA_FOTO_TELEGRAM],
+        },
+        token=chave,
+        cliente_http=cliente_http,
+        timeout=timeout,
+    )
 
 
 def editar_mensagem_telegram(

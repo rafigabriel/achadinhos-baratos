@@ -54,6 +54,32 @@ class EscopoCupom(models.TextChoices):
     LISTA_ANUNCIOS = "lista_anuncios", "Lista de IDs de anúncios"
 
 
+class OrdenacaoColetaShopee(models.IntegerChoices):
+    RELEVANCIA = 1, "Relevância"
+    MAIS_VENDIDOS = 2, "Mais vendidos"
+    MENOR_PRECO = 4, "Menor preço"
+    MAIOR_COMISSAO = 5, "Maior taxa de comissão"
+
+
+class EstiloMensagemCanal(models.TextChoices):
+    CLASSICO = "classico", "Clássico editorial (título + preço na mesma linha)"
+    DESTAQUE = "destaque", "Destaque achadinhos (gancho + blocos separados)"
+
+
+BLOCOS_LAYOUT_VALIDOS = (
+    "publicidade",
+    "gancho",
+    "titulo",
+    "preco",
+    "cupom",
+    "sinais",
+    "conferencia",
+    "link",
+    "aviso_comissao",
+)
+ORDEM_BLOCOS_PADRAO = "publicidade,gancho,titulo,preco,cupom,sinais,link,aviso_comissao"
+
+
 class EstadoPublicacao(models.TextChoices):
     EM_REVISAO = "em_revisao", "Em revisão"
     APROVADA = "aprovada", "Aprovada"
@@ -133,6 +159,8 @@ class OfertasQuerySet(models.QuerySet):
                 ("disponivel_atual", "disponivel"),
                 ("posicao_atual", "posicao"),
                 ("elegivel_atual", "elegivel"),
+                ("taxa_comissao_atual", "taxa_comissao"),
+                ("vendas_atuais", "vendas"),
                 ("ultima_coleta", "observado_em"),
             )
         }
@@ -172,6 +200,7 @@ class Oferta(models.Model):
     titulo = models.CharField("título", max_length=300)
     categoria = models.CharField(max_length=160)
     url = models.URLField("URL original do produto", max_length=2048)
+    imagem_url = models.URLField("URL da foto do produto", max_length=2048, blank=True)
     objects = OfertasQuerySet.as_manager()
 
     class Meta:
@@ -188,13 +217,16 @@ class Oferta(models.Model):
     def clean(self):
         super().clean()
         validar_url_produto(self.plataforma, self.url)
+        if self.imagem_url:
+            if not _validar_estrutura_https(self.imagem_url):
+                raise ValidationError({"imagem_url": "Use uma URL HTTPS válida para a foto do produto."})
 
     def __str__(self):
         return f"{self.titulo} · {self.variante} ({self.get_plataforma_display()})"
 
 
 class ExecucaoColeta(models.Model):
-    """Uma consulta ao ranking oficial do Mercado Livre Brasil, identificada pelo operador."""
+    """Uma consulta oficial de descoberta (Mercado Livre ou Shopee Open API)."""
 
     class Estado(models.TextChoices):
         PENDENTE = "pendente", "Pendente"
@@ -202,7 +234,12 @@ class ExecucaoColeta(models.Model):
         CONCLUIDA = "concluida", "Concluída"
 
     identificador = models.CharField("ID da coleta", max_length=80, primary_key=True)
-    categoria_id = models.CharField("categoria do ranking MLB", max_length=40)
+    plataforma = models.CharField(
+        max_length=20,
+        choices=Plataforma.choices,
+        default=Plataforma.MERCADO_LIVRE,
+    )
+    categoria_id = models.CharField("categoria ou filtro da coleta", max_length=160)
     limite = models.PositiveSmallIntegerField("limite de candidatos")
     estado = models.CharField(max_length=10, choices=Estado.choices, default=Estado.PENDENTE)
     iniciada_em = models.DateTimeField("primeira tentativa", default=timezone.now)
@@ -218,7 +255,7 @@ class ExecucaoColeta(models.Model):
         ordering = ["-iniciada_em"]
 
     def __str__(self):
-        return f"{self.identificador} · {self.categoria_id} ({self.get_estado_display()})"
+        return f"{self.identificador} · {self.get_plataforma_display()} · {self.categoria_id} ({self.get_estado_display()})"
 
 
 class Observacao(models.Model):
@@ -240,10 +277,20 @@ class Observacao(models.Model):
     titulo = models.CharField("título observado", max_length=300)
     categoria = models.CharField("categoria observada", max_length=160)
     url = models.URLField("URL observada", max_length=2048)
+    imagem_url = models.URLField("URL da foto observada", max_length=2048, blank=True)
     posicao = models.PositiveIntegerField(
         "posição no ranking", null=True, blank=True, validators=[MinValueValidator(1)],
     )
     elegivel = models.BooleanField("elegível para comissão", null=True, blank=True)
+    taxa_comissao = models.DecimalField(
+        "taxa de comissão (%)",
+        max_digits=6,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.00"))],
+    )
+    vendas = models.PositiveIntegerField("vendas acumuladas", null=True, blank=True)
 
     class Meta:
         verbose_name = "observação"
@@ -255,6 +302,10 @@ class Observacao(models.Model):
             models.CheckConstraint(
                 condition=models.Q(posicao__isnull=True) | models.Q(posicao__gte=1),
                 name="observacao_posicao_valida",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(taxa_comissao__isnull=True) | models.Q(taxa_comissao__gte=0),
+                name="observacao_comissao_nao_negativa",
             ),
         ]
 
@@ -307,6 +358,12 @@ class CanalDestino(models.Model):
     )
     aceita_mercado_livre = models.BooleanField("habilitado para Mercado Livre", default=False)
     aceita_shopee = models.BooleanField("habilitado para Shopee", default=False)
+    sub_id_padrao = models.CharField(
+        "Sub_id / etiqueta padrão do canal",
+        max_length=50,
+        blank=True,
+        help_text="Opcional (ex.: tg_casa). Na Shopee, é gravado automaticamente como Sub_id do link curto.",
+    )
     ativo = models.BooleanField(default=True)
     pausado = models.BooleanField(
         "envio automático pausado",
@@ -370,6 +427,43 @@ class CanalDestino(models.Model):
         default=True,
         help_text="Desmarque para bloquear qualquer repetição durante toda a janela (1h a 7 dias), mesmo com nova queda de preço.",
     )
+    estilo_mensagem = models.CharField(
+        "estilo da mensagem",
+        max_length=20,
+        choices=EstiloMensagemCanal.choices,
+        default=EstiloMensagemCanal.CLASSICO,
+        help_text="Escolha 'Destaque achadinhos' para usar gancho no topo, De/Por em linhas próprias e blocos ordenáveis.",
+    )
+    ordem_blocos = models.CharField(
+        "ordem dos blocos (modo Destaque)",
+        max_length=240,
+        default=ORDEM_BLOCOS_PADRAO,
+        help_text=(
+            "Blocos separados por vírgula: publicidade, gancho, titulo, preco, cupom, sinais, conferencia, link, aviso_comissao. "
+            "(publicidade e link são sempre obrigatórios)."
+        ),
+    )
+    enviar_foto = models.BooleanField(
+        "enviar foto do produto quando disponível",
+        default=True,
+        help_text="No Telegram usa sendPhoto com legenda; se a imagem falhar ou faltar, faz fallback automático para texto.",
+    )
+    carimbar_marca_foto = models.BooleanField(
+        "carimbar selo @canal na foto",
+        default=True,
+        help_text="Aplica etiqueta discreta com a marca do canal na imagem enviada.",
+    )
+    texto_marca_foto = models.CharField(
+        "texto do selo na foto",
+        max_length=60,
+        blank=True,
+        help_text="Opcional (ex.: @BeneBenito). Se vazio, usa o endereço @ do canal ou o nome.",
+    )
+    usar_gancho_ia = models.BooleanField(
+        "gerar gancho criativo com IA (com fallback automático)",
+        default=False,
+        help_text="Usa ACHADINHOS_GEMINI_API_KEY (gemini-flash) apenas na frase inicial; preços, cupons e links permanecem travados pelo Python.",
+    )
 
     class Meta:
         verbose_name = "canal de destino"
@@ -429,9 +523,48 @@ class CanalDestino(models.Model):
             return "telegram:padrao"
         return f"canal:{self.pk or self.nome}"
 
+    def sub_id_shopee(self) -> str:
+        import re as _re
+
+        base = (self.sub_id_padrao or self.identificador_externo or self.nome or "canal").strip()
+        limpo = _re.sub(r"[^a-zA-Z0-9]", "", base)[:50]
+        return limpo or f"canal{self.pk or 1}"
+
+    def marca_efetiva_foto(self) -> str:
+        manual = (self.texto_marca_foto or "").strip()
+        if manual:
+            return manual[:60]
+        ext = (self.identificador_externo or "").strip()
+        if ext.startswith("@"):
+            return ext[:60]
+        return (self.nome or "@achadinhos").strip()[:60]
+
+    def blocos_layout_efetivos(self) -> tuple[str, ...]:
+        bruto = (self.ordem_blocos or ORDEM_BLOCOS_PADRAO).strip()
+        vistos: list[str] = []
+        for item in bruto.split(","):
+            chave = item.strip().lower()
+            if chave in BLOCOS_LAYOUT_VALIDOS and chave not in vistos:
+                vistos.append(chave)
+        if not vistos:
+            vistos = list(ORDEM_BLOCOS_PADRAO.split(","))
+        if "publicidade" not in vistos:
+            vistos.insert(0, "publicidade")
+        if "link" not in vistos:
+            vistos.append("link")
+        return tuple(vistos)
+
     def clean(self):
         super().clean()
-        for campo in ("nome", "identificador_externo", "identidade_remetente", "fuso_horario"):
+        for campo in (
+            "nome",
+            "identificador_externo",
+            "identidade_remetente",
+            "fuso_horario",
+            "sub_id_padrao",
+            "texto_marca_foto",
+            "ordem_blocos",
+        ):
             valor = getattr(self, campo, None)
             if isinstance(valor, str):
                 setattr(self, campo, valor.strip())
@@ -468,6 +601,28 @@ class CanalDestino(models.Model):
             erros["janela_fim"] = (
                 "Defina horários de abertura e fechamento distintos ou marque Operar 24 horas."
             )
+
+        bruto_blocos = (self.ordem_blocos or "").strip()
+        if bruto_blocos:
+            partes_b = [b.strip().lower() for b in bruto_blocos.split(",") if b.strip()]
+            desconhecidos = [b for b in partes_b if b not in BLOCOS_LAYOUT_VALIDOS]
+            if desconhecidos:
+                erros["ordem_blocos"] = (
+                    f"Blocos inválidos: {', '.join(desconhecidos)}. "
+                    f"Use apenas: {', '.join(BLOCOS_LAYOUT_VALIDOS)}."
+                )
+            elif "publicidade" not in partes_b or "link" not in partes_b:
+                erros["ordem_blocos"] = (
+                    "Os blocos 'publicidade' e 'link' são obrigatórios na ordem de layout."
+                )
+            else:
+                unicos_b: list[str] = []
+                for b in partes_b:
+                    if b not in unicos_b:
+                        unicos_b.append(b)
+                self.ordem_blocos = ",".join(unicos_b)
+        else:
+            self.ordem_blocos = ORDEM_BLOCOS_PADRAO
 
         if erros:
             raise ValidationError(erros)
@@ -806,6 +961,35 @@ class BuscaSalva(models.Model):
         default=False,
         help_text="Aprova automaticamente para envio quando preço estiver recente, com link ativo do canal e sem bloqueios.",
     )
+    coletar_shopee_automaticamente = models.BooleanField(
+        "garimpar automaticamente na Shopee Open API antes do motor",
+        default=False,
+        help_text="Quando marcado (e com ACHADINHOS_SHOPEE_APP_ID/SECRET definidos), consulta a API oficial da Shopee periodicamente e gera links curtos s.shopee.com.br por canal.",
+    )
+    ordenacao_shopee = models.PositiveSmallIntegerField(
+        "critério de garimpo na Shopee",
+        choices=OrdenacaoColetaShopee.choices,
+        default=OrdenacaoColetaShopee.MAIS_VENDIDOS,
+    )
+    comissao_minima_percentual = models.DecimalField(
+        "comissão mínima (%)",
+        max_digits=5,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.01")), MaxValueValidator(Decimal("100.00"))],
+        help_text="Opcional (ex.: 8.00 para exigir pelo menos 8% de comissão na Shopee).",
+    )
+    intervalo_coleta_minutos = models.PositiveIntegerField(
+        "intervalo entre coletas automáticas (minutos)",
+        default=60,
+        validators=[MinValueValidator(5), MaxValueValidator(1440)],
+    )
+    ultima_coleta_remota_em = models.DateTimeField(
+        "última coleta automática em",
+        null=True,
+        blank=True,
+    )
 
     class Meta:
         verbose_name = "busca salva"
@@ -833,6 +1017,10 @@ class BuscaSalva(models.Model):
             erros["auto_aprovar"] = (
                 "Marque também 'Abastecer fila automaticamente no motor' para usar a autoaprovação."
             )
+        if self.coletar_shopee_automaticamente and self.plataforma == Plataforma.MERCADO_LIVRE:
+            erros["coletar_shopee_automaticamente"] = (
+                "O garimpo automático da Shopee só pode ser ativado em buscas da Shopee ou multi-loja."
+            )
         if erros:
             raise ValidationError(erros)
 
@@ -844,6 +1032,7 @@ class BuscaSalva(models.Model):
             ("titulo__icontains", self.termo),
             ("posicao_atual__lte", self.posicao_maxima),
             ("subida__gte", self.subida_minima),
+            ("taxa_comissao_atual__gte", self.comissao_minima_percentual),
         ):
             if valor is not None and valor != "":
                 criterios[consulta] = valor
@@ -971,6 +1160,8 @@ class Publicacao(models.Model):
         help_text="Registre por que descartou ou encerrou a oferta para refinar os filtros.",
     )
     texto_mensagem = models.TextField("mensagem preparada", blank=True)
+    gancho_criativo = models.CharField("gancho de abertura", max_length=180, blank=True)
+    enviada_com_foto = models.BooleanField("enviada com foto (sendPhoto)", default=False)
     id_mensagem_externa = models.CharField(
         "ID da mensagem no canal",
         max_length=160,

@@ -5,6 +5,7 @@ from django.db import DatabaseError, transaction
 from django.utils import timezone
 from django.utils.timezone import is_aware
 
+from .apresentacao import ErroMidiaOferta, baixar_e_preparar_foto_oferta, gerar_gancho_oferta
 from .cupons import CalculoCupom, selecionar_melhor_cupom
 from .curadoria import (
     analisar_sinais_oferta,
@@ -17,6 +18,7 @@ from .models import (
     CanalDestino,
     ContaAfiliado,
     EstadoPublicacao,
+    EstiloMensagemCanal,
     LinkAfiliado,
     Observacao,
     Oferta,
@@ -25,9 +27,13 @@ from .models import (
     TipoCanal,
 )
 from .telegram import (
+    LIMITE_LEGENDA_FOTO_TELEGRAM,
     ErroTelegram,
+    ErroTelegramDefinitivo,
     ErroTelegramIncerto,
+    editar_legenda_telegram,
     editar_mensagem_telegram,
+    enviar_foto_telegram,
     enviar_mensagem_telegram,
     obter_token_telegram,
 )
@@ -53,7 +59,8 @@ def _validar_instante_opcional(instante, campo):
 
 @transaction.atomic
 def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titulo, categoria,
-                         url, observado_em, preco, disponivel, posicao=None, elegivel=None):
+                         url, observado_em, preco, disponivel, posicao=None, elegivel=None,
+                         imagem_url="", taxa_comissao=None, vendas=None):
     """Registra uma amostra e devolve (observação, criada). O instante identifica repetições."""
     if not isinstance(observado_em, datetime) or not is_aware(observado_em):
         raise ValidationError("A data da observação deve incluir o fuso horário.")
@@ -61,6 +68,8 @@ def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titul
         raise ValidationError("Informe disponibilidade e elegibilidade como valores booleanos.")
     if posicao is not None and type(posicao) is not int:
         raise ValidationError("Informe a posição como número inteiro positivo.")
+    if vendas is not None and (type(vendas) is not int or vendas < 0):
+        raise ValidationError("Informe as vendas acumuladas como número inteiro não negativo.")
     identidade = dict(plataforma=plataforma, anuncio_id=anuncio_id, vendedor_id=vendedor_id,
                       variante=variante)
     metadados = dict(titulo=titulo, categoria=categoria, url=url)
@@ -69,11 +78,23 @@ def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titul
             if not isinstance(valor, str) or not valor.strip():
                 raise ValidationError({chave: "Informe um texto válido."})
             campos[chave] = valor.strip()
-    candidata = Oferta(**identidade, **metadados)
+    img_limpa = imagem_url.strip() if isinstance(imagem_url, str) else ""
+    defaults_oferta = {**metadados, "imagem_url": img_limpa}
+    candidata = Oferta(**identidade, **defaults_oferta)
     candidata.full_clean(validate_unique=False, validate_constraints=False)
-    oferta, nova = Oferta.objects.select_for_update().get_or_create(**identidade, defaults=metadados)
-    amostra = Observacao(oferta=oferta, observado_em=observado_em, preco=preco,
-                         disponivel=disponivel, posicao=posicao, elegivel=elegivel, **metadados)
+    oferta, nova = Oferta.objects.select_for_update().get_or_create(**identidade, defaults=defaults_oferta)
+    amostra = Observacao(
+        oferta=oferta,
+        observado_em=observado_em,
+        preco=preco,
+        disponivel=disponivel,
+        posicao=posicao,
+        elegivel=elegivel,
+        imagem_url=img_limpa,
+        taxa_comissao=taxa_comissao,
+        vendas=vendas,
+        **metadados,
+    )
     amostra.full_clean(validate_unique=False, validate_constraints=False)
     anterior = oferta.observacoes.filter(observado_em=observado_em).first()
     if anterior:
@@ -83,9 +104,13 @@ def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titul
         return anterior, False
     amostra.save()
     if not nova and not oferta.observacoes.filter(observado_em__gt=observado_em).exists():
+        campos_att = list(metadados)
         for chave, valor in metadados.items():
             setattr(oferta, chave, valor)
-        oferta.save(update_fields=list(metadados))
+        if img_limpa:
+            oferta.imagem_url = img_limpa
+            campos_att.append("imagem_url")
+        oferta.save(update_fields=campos_att)
     return amostra, True
 
 
@@ -173,6 +198,77 @@ def registrar_link_afiliado(
     return candidato, True
 
 
+def _resolver_gancho_canal(oferta: Oferta, obs_atual, canal: CanalDestino, gancho_atual: str = "", *, regerar: bool = False) -> str:
+    if getattr(canal, "estilo_mensagem", EstiloMensagemCanal.CLASSICO) != EstiloMensagemCanal.DESTAQUE:
+        return ""
+    if "gancho" not in canal.blocos_layout_efetivos():
+        return ""
+    if gancho_atual and not regerar:
+        return gancho_atual
+    return gerar_gancho_oferta(
+        titulo=obs_atual.titulo,
+        categoria=obs_atual.categoria,
+        anuncio_id=oferta.anuncio_id,
+        usar_ia=bool(getattr(canal, "usar_gancho_ia", False)),
+    )
+
+
+def despachar_midia_ou_texto_telegram(
+    *,
+    chat_id: str,
+    texto: str,
+    imagem_url: str,
+    enviar_foto: bool,
+    carimbar_marca: bool,
+    marca_canal: str,
+    token: str,
+    cliente_http=None,
+    cliente_imagem=None,
+) -> tuple[str, bool]:
+    """Envia sendPhoto carimbada quando elegível; faz fallback automático para sendMessage se a mídia falhar."""
+    url_img = (imagem_url or "").strip()
+    if enviar_foto and url_img and len(texto) <= LIMITE_LEGENDA_FOTO_TELEGRAM:
+        foto_pronta: bytes | None = None
+        try:
+            foto_pronta = baixar_e_preparar_foto_oferta(
+                url_img,
+                marca=marca_canal,
+                aplicar_carimbo=carimbar_marca,
+                cliente_http=cliente_imagem,
+            )
+        except ErroMidiaOferta:
+            foto_pronta = None
+
+        if foto_pronta:
+            try:
+                msg_id = enviar_foto_telegram(
+                    chat_id=chat_id,
+                    foto_bytes=foto_pronta,
+                    legenda=texto,
+                    token=token,
+                    cliente_http=cliente_http,
+                )
+                return msg_id, True
+            except ErroTelegramDefinitivo as exc:
+                # Se a recusa for específica da imagem, entrega texto; se for chat/token inválido, propaga o erro real.
+                texto_erro = str(exc).lower()
+                if any(
+                    termo in texto_erro
+                    for termo in ("photo", "image", "media", "caption", "send_photos")
+                ):
+                    pass
+                else:
+                    raise
+
+    msg_id = enviar_mensagem_telegram(
+        chat_id=chat_id,
+        texto=texto,
+        token=token,
+        cliente_http=cliente_http,
+    )
+    return msg_id, False
+
+
 def _aplicar_calculo_cupom_em_publicacao(pub: Publicacao, calculo: CalculoCupom | None):
     if calculo is not None and calculo.aplicavel and calculo.cupom is not None:
         pub.cupom = calculo.cupom
@@ -242,11 +338,14 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
         categoria_atual=obs_atual.categoria,
         agora=instante,
     )
+    gancho = _resolver_gancho_canal(oferta_travada, obs_atual, canal)
     texto = montar_mensagem_oferta(
         oferta_travada,
         link_ativo,
+        canal=canal,
         analise=analise,
         calculo_cupom=calculo,
+        gancho_criativo=gancho,
         agora=instante,
         placeholder_link=PLACEHOLDER_LINK,
     )
@@ -258,6 +357,7 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
         estado=EstadoPublicacao.EM_REVISAO,
         preco_referencia=obs_atual.preco,
         motivo_selecao=analise.motivo_selecao,
+        gancho_criativo=gancho,
         texto_mensagem=texto,
         criada_em=instante,
     )
@@ -293,15 +393,19 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao, *, agora=None) -> Publ
         cupom_preferido=pub.cupom if pub.cupom_id else None,
         agora=instante,
     )
+    gancho = _resolver_gancho_canal(pub.oferta, obs_atual, pub.canal, pub.gancho_criativo, regerar=True)
     pub.link_afiliado = link_ativo
     pub.preco_referencia = obs_atual.preco
     _aplicar_calculo_cupom_em_publicacao(pub, calculo)
     pub.motivo_selecao = analise.motivo_selecao
+    pub.gancho_criativo = gancho
     pub.texto_mensagem = montar_mensagem_oferta(
         pub.oferta,
         link_ativo,
+        canal=pub.canal,
         analise=analise,
         calculo_cupom=calculo,
+        gancho_criativo=gancho,
         agora=instante,
         placeholder_link=PLACEHOLDER_LINK,
     )
@@ -342,12 +446,17 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
         pub.preco_referencia = diag.ultima_observacao.preco
         _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
         pub.motivo_selecao = analise_sync.motivo_selecao
+        pub.gancho_criativo = _resolver_gancho_canal(
+            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo
+        )
         if texto_mensagem is None:
             pub.texto_mensagem = montar_mensagem_oferta(
                 pub.oferta,
                 pub.link_afiliado,
+                canal=pub.canal,
                 analise=analise_sync,
                 calculo_cupom=diag.calculo_cupom,
+                gancho_criativo=pub.gancho_criativo,
                 agora=instante,
                 placeholder_link=PLACEHOLDER_LINK,
             )
@@ -357,10 +466,15 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
     if texto_mensagem is not None:
         pub.texto_mensagem = texto_mensagem
     elif not pub.texto_mensagem and diag.ultima_observacao is not None:
+        pub.gancho_criativo = _resolver_gancho_canal(
+            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo
+        )
         pub.texto_mensagem = montar_mensagem_oferta(
             pub.oferta,
             pub.link_afiliado,
+            canal=pub.canal,
             calculo_cupom=diag.calculo_cupom,
+            gancho_criativo=pub.gancho_criativo,
             agora=instante,
         )
     elif pub.link_afiliado_id and PLACEHOLDER_LINK in pub.texto_mensagem:
@@ -374,11 +488,16 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
         pub.preco_referencia = diag.ultima_observacao.preco
         _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
         pub.motivo_selecao = analise.motivo_selecao
+        pub.gancho_criativo = _resolver_gancho_canal(
+            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo
+        )
         pub.texto_mensagem = montar_mensagem_oferta(
             pub.oferta,
             pub.link_afiliado,
+            canal=pub.canal,
             analise=analise,
             calculo_cupom=diag.calculo_cupom,
+            gancho_criativo=pub.gancho_criativo,
             agora=instante,
             placeholder_link=PLACEHOLDER_LINK,
         )
@@ -391,6 +510,7 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
                 "desconto_cupom",
                 "codigo_cupom_aplicado",
                 "motivo_selecao",
+                "gancho_criativo",
                 "link_afiliado",
                 "texto_mensagem",
             ]
@@ -470,6 +590,7 @@ def publicar_no_telegram(
     *,
     token: str | None = None,
     cliente_http=None,
+    cliente_imagem=None,
     agora=None,
 ) -> tuple[Publicacao, bool]:
     """Reserva duravelmente antes do HTTP e sinaliza ENVIO_INCERTO se a confirmação se perder."""
@@ -519,16 +640,28 @@ def publicar_no_telegram(
             chat_id = pub.canal.identificador_externo
             texto_envio = pub.texto_mensagem
             motivo_repub = diag.motivo_republicacao
+            url_foto = (
+                (diag.ultima_observacao.imagem_url if diag.ultima_observacao else "")
+                or pub.oferta.imagem_url
+            )
+            deve_enviar_foto = bool(pub.canal.enviar_foto)
+            deve_carimbar = bool(pub.canal.carimbar_marca_foto)
+            marca_foto = pub.canal.marca_efetiva_foto()
 
     if motivo_devolucao:
         raise ValidationError(motivo_devolucao)
 
     try:
-        message_id = enviar_mensagem_telegram(
+        message_id, saiu_com_foto = despachar_midia_ou_texto_telegram(
             chat_id=chat_id,
             texto=texto_envio,
+            imagem_url=url_foto,
+            enviar_foto=deve_enviar_foto,
+            carimbar_marca=deve_carimbar,
+            marca_canal=marca_foto,
             token=chave,
             cliente_http=cliente_http,
+            cliente_imagem=cliente_imagem,
         )
     except ErroTelegramIncerto as exc:
         detalhe = str(exc)[:500]
@@ -562,6 +695,7 @@ def publicar_no_telegram(
                     f"A reserva mudou durante o envio. Confira a mensagem {message_id} no canal antes de conciliar."
                 )
             pub_final.id_mensagem_externa = str(message_id)
+            pub_final.enviada_com_foto = saiu_com_foto
             pub_final.estado = EstadoPublicacao.PUBLICADA
             pub_final.publicada_em = instante
             pub_final.envio_reservado_em = None
@@ -570,6 +704,7 @@ def publicar_no_telegram(
             pub_final.save(
                 update_fields=[
                     "id_mensagem_externa",
+                    "enviada_com_foto",
                     "estado",
                     "publicada_em",
                     "envio_reservado_em",
@@ -733,16 +868,26 @@ def encerrar_publicacao(
         chat_id = pub.canal.identificador_externo
         msg_id = pub.id_mensagem_externa
         eh_telegram = pub.canal.tipo == TipoCanal.TELEGRAM
+        eh_foto = bool(pub.enviada_com_foto)
 
     if atualizar_telegram and eh_telegram and msg_id:
         try:
-            editar_mensagem_telegram(
-                chat_id=chat_id,
-                message_id=msg_id,
-                texto=texto_atualizado,
-                token=token,
-                cliente_http=cliente_http,
-            )
+            if eh_foto:
+                editar_legenda_telegram(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    legenda=texto_atualizado,
+                    token=token,
+                    cliente_http=cliente_http,
+                )
+            else:
+                editar_mensagem_telegram(
+                    chat_id=chat_id,
+                    message_id=msg_id,
+                    texto=texto_atualizado,
+                    token=token,
+                    cliente_http=cliente_http,
+                )
         except ErroTelegram as exc:
             raise ValidationError(str(exc)) from None
 

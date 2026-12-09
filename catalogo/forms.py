@@ -19,7 +19,12 @@ from .models import (
     Plataforma,
     Publicacao,
 )
-from .servicos import PLACEHOLDER_LINK, _aplicar_calculo_cupom_em_publicacao, registrar_observacao
+from .servicos import (
+    PLACEHOLDER_LINK,
+    _aplicar_calculo_cupom_em_publicacao,
+    _resolver_gancho_canal,
+    registrar_observacao,
+)
 
 
 FORMATOS_DATA_HORA = [
@@ -118,6 +123,13 @@ class ObservacaoAssistidaForm(forms.Form):
         widget=forms.URLInput(attrs={"size": 80}),
         help_text="Endereço HTTPS direto do produto em mercadolivre.com.br ou shopee.com.br.",
     )
+    imagem_url = forms.URLField(
+        label="URL da foto do produto (opcional)",
+        max_length=2048,
+        required=False,
+        widget=forms.URLInput(attrs={"size": 80}),
+        help_text="Opcional (HTTPS de mlstatic.com ou shopee.com.br para envio com selo @canal).",
+    )
     observado_em = forms.DateTimeField(
         label="Observado em",
         initial=_instante_padrao,
@@ -192,6 +204,7 @@ class ObservacaoAssistidaForm(forms.Form):
             "titulo": oferta.titulo,
             "categoria": oferta.categoria,
             "url": oferta.url,
+            "imagem_url": oferta.imagem_url,
             "observado_em": _instante_padrao(),
             "disponivel": ultima.disponivel if ultima else True,
             "posicao": ultima.posicao if ultima else None,
@@ -330,16 +343,20 @@ class PublicacaoCriacaoForm(forms.ModelForm):
                     preco_bruto=obs_atual.preco,
                     categoria_atual=obs_atual.categoria,
                 )
+                gancho = _resolver_gancho_canal(oferta, obs_atual, canal)
                 self.instance.estado = EstadoPublicacao.EM_REVISAO
                 self.instance.preco_referencia = obs_atual.preco
                 _aplicar_calculo_cupom_em_publicacao(self.instance, calculo)
                 self.instance.motivo_selecao = analise.motivo_selecao
+                self.instance.gancho_criativo = gancho
                 self.instance.link_afiliado = link_ativo
                 self.instance.texto_mensagem = montar_mensagem_oferta(
                     oferta,
                     link_ativo,
+                    canal=canal,
                     analise=analise,
                     calculo_cupom=calculo,
+                    gancho_criativo=gancho,
                     placeholder_link=PLACEHOLDER_LINK,
                 )
         if not self.errors:
@@ -378,6 +395,7 @@ class CanalDestinoForm(forms.ModelForm):
             "publico",
             "aceita_mercado_livre",
             "aceita_shopee",
+            "sub_id_padrao",
             "ativo",
             "pausado",
             "identidade_remetente",
@@ -392,10 +410,19 @@ class CanalDestinoForm(forms.ModelForm):
             "quarentena_horas",
             "escopo_quarentena",
             "permitir_republicacao_queda",
+            "estilo_mensagem",
+            "ordem_blocos",
+            "enviar_foto",
+            "carimbar_marca_foto",
+            "texto_marca_foto",
+            "usar_gancho_ia",
         )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        for campo_opc in ("estilo_mensagem", "ordem_blocos"):
+            if campo_opc in self.fields:
+                self.fields[campo_opc].required = False
         if self.instance and self.instance.dias_ativos:
             atuais = [
                 parte.strip()
@@ -404,6 +431,14 @@ class CanalDestinoForm(forms.ModelForm):
             ]
             if atuais:
                 self.fields["dias_ativos_opcoes"].initial = atuais
+
+    def clean_estilo_mensagem(self):
+        val = self.cleaned_data.get("estilo_mensagem")
+        return val or "classico"
+
+    def clean_ordem_blocos(self):
+        val = (self.cleaned_data.get("ordem_blocos") or "").strip()
+        return val or "publicidade,gancho,titulo,preco,cupom,sinais,link,aviso_comissao"
 
     def clean(self):
         dados = super().clean()
@@ -421,6 +456,20 @@ class BuscaSalvaForm(forms.ModelForm):
     class Meta:
         model = BuscaSalva
         fields = "__all__"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        for campo_com_padrao in ("ordenacao_shopee", "intervalo_coleta_minutos"):
+            if campo_com_padrao in self.fields:
+                self.fields[campo_com_padrao].required = False
+
+    def clean_ordenacao_shopee(self):
+        val = self.cleaned_data.get("ordenacao_shopee")
+        return val if val not in (None, "") else 2
+
+    def clean_intervalo_coleta_minutos(self):
+        val = self.cleaned_data.get("intervalo_coleta_minutos")
+        return val if val not in (None, "") else 60
 
     def clean(self):
         dados = super().clean()

@@ -5,7 +5,7 @@
 {% block content %}
 <form method="post">{% csrf_token %}
   {{ form.as_p }}
-  <p><button type="submit" class="button default">Consultar Mercado Livre</button></p>
+  <p><button type="submit" class="button default">{{ rotulo_botao|default:"Consultar Mercado Livre" }}</button></p>
 </form>
 {% if resultado %}
 <h2>Resultado da simulação</h2>

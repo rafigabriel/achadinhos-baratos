@@ -36,6 +36,12 @@ class Command(BaseCommand):
             help="Restringe a avaliação ao ID de um canal de destino específico.",
         )
         parser.add_argument(
+            "--busca",
+            type=int,
+            default=None,
+            help="Restringe a coleta, o abastecimento e o despacho ao ID de uma busca salva.",
+        )
+        parser.add_argument(
             "--max-por-ciclo",
             type=int,
             default=5,
@@ -110,6 +116,7 @@ class Command(BaseCommand):
                     simular=simular,
                     agora=instante_fixo,
                     canal_id=options["canal"],
+                    busca_id=options["busca"],
                     max_por_ciclo=options["max_por_ciclo"],
                 )
                 self._imprimir_execucao(execucao)

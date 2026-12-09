@@ -4,7 +4,10 @@ import os
 import secrets
 from pathlib import Path
 
+from achadinhos.env import carregar_dotenv
+
 BASE_DIR = Path(__file__).resolve().parent.parent
+carregar_dotenv(BASE_DIR / ".env")
 SECRET_KEY = os.environ.get("ACHADINHOS_SECRET_KEY") or secrets.token_urlsafe(64)
 DEBUG = True
 ALLOWED_HOSTS = ["localhost", "127.0.0.1", "[::1]"]

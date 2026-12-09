@@ -12,6 +12,9 @@ from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.timezone import is_aware
 
+from .coleta import emitir_link_shopee_para_canal, executar_coleta_shopee
+from .conectores.mercado_livre import ErroColeta
+from .conectores.shopee import ErroShopee, obter_credenciais_shopee
 from .curadoria import diagnosticar_publicacao, obter_minutos_validade_observacao
 from .models import (
     ESTADOS_PUBLICACAO_ABERTA,
@@ -20,12 +23,14 @@ from .models import (
     ConfiguracaoMotor,
     EstadoPublicacao,
     ExecucaoMotor,
+    Plataforma,
     Publicacao,
     TipoCanal,
 )
 from .servicos import (
     _sincronizar_e_validar_prontidao,
     aprovar_publicacao,
+    despachar_midia_ou_texto_telegram,
     enfileirar_para_curadoria,
 )
 from .telegram import (
@@ -393,24 +398,111 @@ def _validar_instante_motor(agora: datetime | None) -> datetime:
     return efetivo
 
 
-def abastecer_fila_pelas_buscas(
+def coletar_fontes_automaticas_do_motor(
     *,
     agora: datetime | None = None,
     canal_id: int | None = None,
+    busca_id: int | None = None,
+    transporte_shopee=None,
 ) -> int:
-    """Enfileira (e autoaprova quando habilitado) candidatos elegíveis das buscas salvas ativas."""
+    """Executa coletas remotas periódicas (Shopee Open API) para buscas salvas elegíveis antes de abastecer a fila."""
     instante = _validar_instante_motor(agora)
     if ConfiguracaoMotor.obter().pausa_global:
         return 0
 
+    app_id_sh, secret_sh = obter_credenciais_shopee()
+    tem_credenciais_shopee = bool(transporte_shopee is not None or (app_id_sh and secret_sh))
+    if not tem_credenciais_shopee:
+        return 0
+
+    buscas = BuscaSalva.objects.filter(abastecer_fila=True, coletar_shopee_automaticamente=True)
+    if busca_id is not None:
+        buscas = buscas.filter(pk=busca_id)
     buscas = list(
-        BuscaSalva.objects.filter(abastecer_fila=True)
+        buscas
+        .exclude(plataforma=Plataforma.MERCADO_LIVRE)
         .select_related("canal_destino")
         .prefetch_related("canais_extras")
         .order_by("pk")
     )
     if not buscas:
         return 0
+
+    novas_observacoes = 0
+    for busca in buscas:
+        canais = [
+            c
+            for c in busca.canais_alvo_ativos()
+            if not c.pausado
+            and c.aceita_plataforma(Plataforma.SHOPEE)
+            and (canal_id is None or c.pk == canal_id)
+        ]
+        if not canais:
+            continue
+
+        intervalo_min = max(5, int(busca.intervalo_coleta_minutos or 60))
+        if (
+            busca.ultima_coleta_remota_em is not None
+            and instante < busca.ultima_coleta_remota_em + timedelta(minutes=intervalo_min)
+        ):
+            continue
+
+        termo_busca = (busca.termo or busca.categoria or "").strip()
+        cat_destino = (busca.categoria or busca.termo or "Geral Shopee").strip()
+        coleta_id = f"auto-sh-b{busca.pk}-{int(instante.timestamp())}"
+        try:
+            res = executar_coleta_shopee(
+                coleta_id=coleta_id,
+                keyword=termo_busca,
+                categoria_destino=cat_destino,
+                sort_type=int(busca.ordenacao_shopee or 2),
+                limite=15,
+                preco_maximo=None if busca.considerar_cupom_no_preco_maximo else busca.preco_maximo,
+                comissao_minima_pct=busca.comissao_minima_percentual,
+                canais_para_link=canais,
+                etiqueta_busca=f"busca{busca.pk}",
+                simular=False,
+                agora=instante,
+                transporte=transporte_shopee,
+            )
+            novas_observacoes += res.novas
+            BuscaSalva.objects.filter(pk=busca.pk).update(ultima_coleta_remota_em=instante)
+        except (ErroColeta, ErroShopee, ValidationError):
+            # Falha remota isolada não derruba o ciclo de despacho do motor.
+            continue
+
+    return novas_observacoes
+
+
+def abastecer_fila_pelas_buscas(
+    *,
+    agora: datetime | None = None,
+    canal_id: int | None = None,
+    busca_id: int | None = None,
+    emitir_links_shopee: bool = False,
+    transporte_shopee=None,
+) -> int:
+    """Enfileira (e autoaprova quando habilitado) candidatos elegíveis das buscas salvas ativas."""
+    instante = _validar_instante_motor(agora)
+    if ConfiguracaoMotor.obter().pausa_global:
+        return 0
+
+    buscas = BuscaSalva.objects.filter(abastecer_fila=True)
+    if busca_id is not None:
+        buscas = buscas.filter(pk=busca_id)
+    buscas = list(
+        buscas
+        .select_related("canal_destino")
+        .prefetch_related("canais_extras")
+        .order_by("pk")
+    )
+    if not buscas:
+        return 0
+
+    app_id_sh, secret_sh = obter_credenciais_shopee()
+    pode_gerar_link_shopee = bool(
+        emitir_links_shopee and (transporte_shopee is not None or (app_id_sh and secret_sh))
+    )
 
     abastecidas = 0
     for busca in buscas:
@@ -429,6 +521,22 @@ def abastecer_fila_pelas_buscas(
             for oferta in candidatos:
                 if not canal.aceita_plataforma(oferta.plataforma):
                     continue
+                if (
+                    pode_gerar_link_shopee
+                    and oferta.plataforma == Plataforma.SHOPEE
+                    and not oferta.links_afiliado.filter(canal=canal, ativo=True).exists()
+                ):
+                    try:
+                        emitir_link_shopee_para_canal(
+                            oferta,
+                            canal,
+                            etiqueta_extra=f"busca{busca.pk}",
+                            agora=instante,
+                            transporte=transporte_shopee,
+                        )
+                    except (ErroShopee, ValidationError):
+                        pass
+
                 aberta = (
                     oferta.publicacoes.filter(
                         canal=canal,
@@ -493,6 +601,7 @@ def planejar_fila_motor(
     *,
     agora: datetime | None = None,
     canal_id: int | None = None,
+    busca_id: int | None = None,
     token_telegram: str | None = None,
 ) -> list[DecisaoPublicacaoMotor]:
     """Projeta a fila de ofertas APROVADAS sem alterar estados nem acionar rede."""
@@ -502,6 +611,8 @@ def planejar_fila_motor(
     filtro = Q(estado=EstadoPublicacao.APROVADA)
     if canal_id is not None:
         filtro &= Q(canal_id=canal_id)
+    if busca_id is not None:
+        filtro &= Q(busca_origem_id=busca_id)
 
     aprovadas = list(
         Publicacao.objects.select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
@@ -721,6 +832,7 @@ def _despachar_publicacao_telegram_com_lock(
     instante: datetime,
     token_telegram: str | None = None,
     cliente_http=None,
+    cliente_imagem=None,
 ) -> DecisaoPublicacaoMotor:
     """Reserva sob lock exclusivo do canal/remetente + publicação e dispara no Telegram."""
     with transaction.atomic(durable=True):
@@ -896,13 +1008,25 @@ def _despachar_publicacao_telegram_com_lock(
         oferta_id = pub.oferta_id
         oferta_titulo = pub.oferta.titulo
         canal_nome = canal.nome
+        url_foto = (
+            (diag.ultima_observacao.imagem_url if diag.ultima_observacao else "")
+            or pub.oferta.imagem_url
+        )
+        deve_enviar_foto = bool(canal.enviar_foto)
+        deve_carimbar = bool(canal.carimbar_marca_foto)
+        marca_foto = canal.marca_efetiva_foto()
 
     try:
-        message_id = enviar_mensagem_telegram(
+        message_id, saiu_com_foto = despachar_midia_ou_texto_telegram(
             chat_id=chat_id,
             texto=texto_envio,
+            imagem_url=url_foto,
+            enviar_foto=deve_enviar_foto,
+            carimbar_marca=deve_carimbar,
+            marca_canal=marca_foto,
             token=chave,
             cliente_http=cliente_http,
+            cliente_imagem=cliente_imagem,
         )
     except ErroTelegramIncerto as exc:
         detalhe = str(exc)[:500]
@@ -948,6 +1072,7 @@ def _despachar_publicacao_telegram_com_lock(
         pub_final = Publicacao.objects.select_for_update().get(pk=publicacao_id)
         if pub_final.envio_reservado_em == instante:
             pub_final.id_mensagem_externa = str(message_id)
+            pub_final.enviada_com_foto = saiu_com_foto
             pub_final.estado = EstadoPublicacao.PUBLICADA
             pub_final.publicada_em = instante
             pub_final.envio_reservado_em = None
@@ -956,6 +1081,7 @@ def _despachar_publicacao_telegram_com_lock(
             pub_final.save(
                 update_fields=[
                     "id_mensagem_externa",
+                    "enviada_com_foto",
                     "estado",
                     "publicada_em",
                     "envio_reservado_em",
@@ -963,6 +1089,7 @@ def _despachar_publicacao_telegram_com_lock(
                     "motivo_republicacao",
                 ]
             )
+    modo_saida = "com foto" if saiu_com_foto else "em texto"
     return DecisaoPublicacaoMotor(
         publicacao_id=publicacao_id,
         oferta_id=oferta_id,
@@ -971,7 +1098,7 @@ def _despachar_publicacao_telegram_com_lock(
         canal_nome=canal_nome,
         acao="enviada",
         codigo_motivo="liberada",
-        detalhe=f"Enviada ao Telegram (message_id {message_id}).",
+        detalhe=f"Enviada ao Telegram {modo_saida} (message_id {message_id}).",
         horario_previsto=instante,
     )
 
@@ -981,9 +1108,12 @@ def executar_ciclo_motor(
     simular: bool = True,
     agora: datetime | None = None,
     canal_id: int | None = None,
+    busca_id: int | None = None,
     max_por_ciclo: int = 5,
     token_telegram: str | None = None,
     cliente_http=None,
+    cliente_imagem=None,
+    transporte_shopee=None,
 ) -> ExecucaoMotor:
     """Executa um ciclo completo do motor (simulação ou execução) e persiste ExecucaoMotor."""
     if not isinstance(simular, bool):
@@ -1000,16 +1130,28 @@ def executar_ciclo_motor(
     try:
         if simular:
             with transaction.atomic():
-                abastecidas = abastecer_fila_pelas_buscas(agora=instante, canal_id=canal_id)
+                abastecidas = abastecer_fila_pelas_buscas(agora=instante, canal_id=canal_id, busca_id=busca_id)
                 plano = planejar_fila_motor(
-                    agora=instante, canal_id=canal_id, token_telegram=token_telegram
+                    agora=instante, canal_id=canal_id, busca_id=busca_id, token_telegram=token_telegram
                 )
                 transaction.set_rollback(True)
             decisoes_finais = plano
         else:
-            abastecidas = abastecer_fila_pelas_buscas(agora=instante, canal_id=canal_id)
+            coletar_fontes_automaticas_do_motor(
+                agora=instante,
+                canal_id=canal_id,
+                busca_id=busca_id,
+                transporte_shopee=transporte_shopee,
+            )
+            abastecidas = abastecer_fila_pelas_buscas(
+                agora=instante,
+                canal_id=canal_id,
+                busca_id=busca_id,
+                emitir_links_shopee=True,
+                transporte_shopee=transporte_shopee,
+            )
             plano = planejar_fila_motor(
-                agora=instante, canal_id=canal_id, token_telegram=token_telegram
+                agora=instante, canal_id=canal_id, busca_id=busca_id, token_telegram=token_telegram
             )
             decisoes_finais = []
             despachos_realizados = 0
@@ -1041,6 +1183,7 @@ def executar_ciclo_motor(
                     instante=instante,
                     token_telegram=token_telegram,
                     cliente_http=cliente_http,
+                    cliente_imagem=cliente_imagem,
                 )
                 decisoes_finais.append(decisao_exec)
                 if decisao_exec.acao in {"enviada", "erro_envio"}:

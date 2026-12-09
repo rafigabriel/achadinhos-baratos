@@ -7,8 +7,18 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.formats import number_format
 
+from .apresentacao import gerar_gancho_oferta
 from .cupons import CalculoCupom, avaliar_cupom_em_oferta, selecionar_melhor_cupom
-from .models import Cupom, EstadoPublicacao, LinkAfiliado, Oferta, Plataforma, Publicacao
+from .models import (
+    CanalDestino,
+    Cupom,
+    EstadoPublicacao,
+    EstiloMensagemCanal,
+    LinkAfiliado,
+    Oferta,
+    Plataforma,
+    Publicacao,
+)
 
 
 JANELA_HISTORICO_DIAS = 30
@@ -165,8 +175,10 @@ def montar_mensagem_oferta(
     oferta: Oferta,
     link_afiliado: LinkAfiliado | None = None,
     *,
+    canal: CanalDestino | None = None,
     analise: AnaliseOferta | None = None,
     calculo_cupom: CalculoCupom | None = None,
+    gancho_criativo: str | None = None,
     agora=None,
     placeholder_link: str = "[vincule o link oficial de afiliado]",
 ) -> str:
@@ -186,6 +198,70 @@ def montar_mensagem_oferta(
     )
     instante_local = timezone.localtime(atual.observado_em)
     url_saida = link_afiliado.url_afiliado if link_afiliado is not None else placeholder_link
+
+    estilo = getattr(canal, "estilo_mensagem", EstiloMensagemCanal.CLASSICO)
+    if estilo == EstiloMensagemCanal.DESTAQUE and canal is not None:
+        blocos = canal.blocos_layout_efetivos()
+        gancho = (gancho_criativo or "").strip()
+        if not gancho and "gancho" in blocos:
+            gancho = gerar_gancho_oferta(
+                titulo=atual.titulo,
+                categoria=atual.categoria,
+                anuncio_id=oferta.anuncio_id,
+                usar_ia=bool(getattr(canal, "usar_gancho_ia", False)),
+            )
+
+        tem_cupom = bool(cupom_calc is not None and cupom_calc.aplicavel)
+        preco_final = cupom_calc.preco_final if tem_cupom else atual.preco
+        preco_cortado: Decimal | None = None
+        if (
+            sinais.historico.queda_comprovada
+            and sinais.historico.mediana_30d is not None
+            and sinais.historico.mediana_30d > preco_final
+        ):
+            preco_cortado = sinais.historico.mediana_30d
+        elif tem_cupom and atual.preco > preco_final:
+            preco_cortado = atual.preco
+
+        mapa_blocos: dict[str, str] = {
+            "publicidade": f"Publicidade · {atual.categoria}",
+            "gancho": gancho,
+            "titulo": f"{atual.titulo}{sufixo_variante}",
+            "preco": (
+                f"De R$ {formatar_reais(preco_cortado)}\nPor R$ {formatar_reais(preco_final)}"
+                if preco_cortado is not None
+                else f"Por R$ {formatar_reais(preco_final)}"
+            ),
+            "cupom": cupom_calc.instrucao_mensagem if tem_cupom else "",
+            "sinais": " ".join(sinais.frases_verificaveis) if sinais.frases_verificaveis else "",
+            "conferencia": f"Conferido em {instante_local:%d/%m/%Y} às {instante_local:%H}h{instante_local:%M}.",
+            "link": f"Compre aqui: {url_saida}",
+            "aviso_comissao": "Posso receber comissão se você comprar por este link.",
+        }
+
+        paragrafos: list[str] = []
+        agrupados_topo: list[str] = []
+        for idx, chave in enumerate(blocos):
+            conteudo = (mapa_blocos.get(chave) or "").strip()
+            if not conteudo:
+                continue
+            # Mantém Publicidade + Gancho juntos no cabeçalho quando consecutivos no topo
+            if chave in {"publicidade", "gancho"} and idx <= 1 and len(agrupados_topo) < 2:
+                agrupados_topo.append(conteudo)
+                continue
+            if agrupados_topo:
+                paragrafos.append("\n".join(agrupados_topo))
+                agrupados_topo = []
+            # Junta cupom logo abaixo do bloco de preço quando vierem em sequência
+            if chave == "cupom" and paragrafos and idx > 0 and blocos[idx - 1] == "preco":
+                paragrafos[-1] = f"{paragrafos[-1]}\n{conteudo}"
+            elif chave == "aviso_comissao" and paragrafos and idx > 0 and blocos[idx - 1] == "link":
+                paragrafos[-1] = f"{paragrafos[-1]}\n{conteudo}"
+            else:
+                paragrafos.append(conteudo)
+        if agrupados_topo:
+            paragrafos.append("\n".join(agrupados_topo))
+        return "\n\n".join(paragrafos)
 
     if cupom_calc is not None and cupom_calc.aplicavel:
         preco_base_cortado = (
