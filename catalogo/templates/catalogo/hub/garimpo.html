@@ -1,0 +1,375 @@
+{% extends "catalogo/hub/base_hub.html" %}
+{% block title %}Garimpar Ofertas{% endblock %}
+{% block page_title %}Garimpar Ofertas · Shopee &amp; Mercado Livre{% endblock %}
+{% block page_subtitle %}Pesquise ofertas reais com comissão ativa, filtre do seu jeito e envie para a fila com copy IA em 1 clique.{% endblock %}
+
+{% block content %}
+<div class="hub-tabs">
+  <a href="?aba=shopee" class="{% if aba == 'shopee' %}active{% endif %}">🧡 Garimpar Shopee (API Ao Vivo)</a>
+  <a href="?aba=radar_ml" class="{% if aba == 'radar_ml' %}active{% endif %}">💛 Radar Top 20 Mercado Livre</a>
+  <a href="?aba=manual" class="{% if aba == 'manual' %}active{% endif %}">➕ Captura Manual / Link</a>
+</div>
+
+{% if aba == 'shopee' %}
+  <section class="hub-card" style="margin-bottom:22px;">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">🔍 Filtros de Garimpo na Shopee</h2>
+      <span class="badge badge-shopee">Emite link s.shopee.com.br + Sub_id automático</span>
+    </div>
+
+    <div class="filter-grid">
+      <div class="field" style="grid-column: span 2;">
+        <label>Palavra-chave ou Nicho</label>
+        <input type="text" id="sh-keyword" placeholder="Ex.: saco a vácuo, conjunto feminino, air fryer..." value="organizador casa">
+      </div>
+      <div class="field">
+        <label>Ordenar por</label>
+        <select id="sh-sort">
+          {% for val, rotulo in ordenacoes_shopee %}
+            <option value="{{ val }}" {% if val == 2 %}selected{% endif %}>{{ rotulo }}</option>
+          {% endfor %}
+        </select>
+      </div>
+      <div class="field">
+        <label>Preço Máx (R$)</label>
+        <input type="text" id="sh-preco-max" inputmode="decimal" placeholder="Ex.: 120,00">
+      </div>
+      <div class="field">
+        <label>Comissão Mín (%)</label>
+        <input type="text" id="sh-comissao-min" inputmode="decimal" placeholder="Ex.: 8">
+      </div>
+      <div class="field">
+        <label>Qtd. Resultados</label>
+        <select id="sh-limite">
+          <option value="12">12 ofertas</option>
+          <option value="24" selected>24 ofertas</option>
+          <option value="36">36 ofertas</option>
+          <option value="50">50 ofertas</option>
+        </select>
+      </div>
+    </div>
+
+    <div class="chip-bar">
+      <span style="font-size:0.76rem;color:var(--text-muted);align-self:center;margin-right:4px;">Nichos rápidos:</span>
+      {% for rotulo, kw in nichos_shopee %}
+        <button type="button" class="chip" onclick="selecionarNichoShopee('{{ kw|escapejs }}')">{{ rotulo }}</button>
+      {% endfor %}
+    </div>
+
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <div class="field" style="flex-direction:row;align-items:center;gap:8px;">
+          <label style="white-space:nowrap;">Enviar para:</label>
+          <select id="sh-canal-alvo" style="padding:7px 11px;">
+            <option value="">Todos os canais Shopee ativos ({{ canais_shopee|length }})</option>
+            {% for c in canais_shopee %}
+              <option value="{{ c.pk }}">{{ c.nome }} ({{ c.get_tipo_display }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
+          <input type="checkbox" id="sh-aprovar-direto" checked> Aprovar direto na fila
+        </label>
+      </div>
+
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button type="button" class="btn" id="btn-salvar-piloto" onclick="salvarFiltroPiloto24h()">💾 Salvar Filtro no Piloto 24h</button>
+        <button type="button" class="btn btn-shopee" id="btn-garimpar-shopee" onclick="executarGarimpoShopee()">🔍 Garimpar Shopee Agora</button>
+      </div>
+    </div>
+  </section>
+
+  <div id="sh-status-bar" style="margin-bottom:14px;font-size:0.86rem;color:var(--text-muted);">
+    Clique em <strong>Garimpar Shopee Agora</strong> ou escolha um nicho acima para buscar ofertas com comissão ativa em tempo real.
+  </div>
+
+  <section id="sh-grid-resultados" class="offers-grid"></section>
+
+{% elif aba == 'radar_ml' %}
+  <section class="hub-card" style="margin-bottom:20px;">
+    <div class="hub-card-header" style="margin-bottom:10px;">
+      <div>
+        <h2 class="hub-card-title">📡 Top 20 Mais Vendidos · {{ categoria_ml_nome }}</h2>
+        <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-muted);">Token Mercado Livre renovado automaticamente. Abra o produto para gerar seu link <code>meli.la</code> ou use a Extensão Chrome 1-Clique.</p>
+      </div>
+    </div>
+    <div class="chip-bar">
+      {% for cod, nome in categorias_radar_ml %}
+        <a href="?aba=radar_ml&categoria_ml={{ cod }}" class="chip {% if cod == categoria_ml_ativa %}active{% endif %}">{{ nome }}</a>
+      {% endfor %}
+    </div>
+  </section>
+
+  {% if erro_radar_ml %}
+    <div class="hub-alert error">{{ erro_radar_ml }}</div>
+  {% endif %}
+
+  <section class="offers-grid">
+    {% for item in itens_radar_ml %}
+      <article class="offer-card">
+        <div class="offer-media">
+          {% if item.imagem_url %}
+            <img src="{{ item.imagem_url }}" alt="" loading="lazy">
+          {% endif %}
+          <div class="offer-float-top">
+            <span class="badge badge-ml">#{{ item.posicao }} Mais Vendido</span>
+          </div>
+        </div>
+        <div class="offer-body">
+          <h3 class="offer-title">{{ item.titulo }}</h3>
+          {% if item.preco %}
+            <div class="offer-price-box">
+              <span class="price-now">R$ {{ item.preco }}</span>
+            </div>
+          {% else %}
+            <div style="font-size:0.78rem;color:var(--text-muted);">Preço exibido na página do anúncio</div>
+          {% endif %}
+          <div style="display:flex;gap:8px;margin-top:auto;padding-top:8px;">
+            {% if item.url %}
+              <a href="{{ item.url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary" style="flex:1;">Abrir no ML ↗</a>
+            {% endif %}
+            <a href="?aba=manual&url={{ item.url|urlencode }}&titulo={{ item.titulo|urlencode }}&preco={{ item.preco|default:''|urlencode }}&imagem_url={{ item.imagem_url|urlencode }}" class="btn btn-sm">+ Fila</a>
+          </div>
+        </div>
+      </article>
+    {% empty %}
+      {% if not erro_radar_ml %}
+        <div class="hub-card">Nenhum item retornado nesta categoria no momento.</div>
+      {% endif %}
+    {% endfor %}
+  </section>
+
+{% else %}
+  <!-- Captura Manual / Colar Link -->
+  <section class="hub-card" style="max-width:780px;">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">➕ Cadastrar Achadinho Manualmente</h2>
+      <span class="badge badge-ia">✨ Gera Copy Gemini Automaticamente</span>
+    </div>
+    <form method="post" action="{% url 'hub_acao_post' %}" style="display:grid;gap:14px;">
+      {% csrf_token %}
+      <input type="hidden" name="acao" value="capturar_manual">
+      <input type="hidden" name="next" value="{% url 'hub_fila' %}">
+
+      <div class="field">
+        <label>URL do Produto (Shopee ou Mercado Livre) *</label>
+        <input type="url" name="url" required placeholder="https://shopee.com.br/... ou https://produto.mercadolivre.com.br/..." value="{{ pre_url }}">
+      </div>
+
+      <div class="field">
+        <label>Título do Produto *</label>
+        <input type="text" name="titulo" required placeholder="Ex.: Sacos a Vácuo Kit 10 Unidades" value="{{ pre_titulo }}">
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Preço Atual Por (R$) *</label>
+          <input type="text" name="preco" required inputmode="decimal" placeholder="31,00" value="{{ pre_preco }}">
+        </div>
+        <div class="field">
+          <label>Preço Riscado De (R$ opcional)</label>
+          <input type="text" name="preco_original" inputmode="decimal" placeholder="85,00">
+        </div>
+        <div class="field">
+          <label>Categoria</label>
+          <input type="text" name="categoria" placeholder="Casa e organização">
+        </div>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Link de Afiliado (meli.la ou opcional na Shopee)</label>
+          <input type="url" name="url_afiliado" placeholder="{% if integracoes.shopee %}Deixe vazio na Shopee p/ gerar automático · Cole meli.la no ML{% else %}https://meli.la/... ou https://s.shopee.com.br/...{% endif %}">
+        </div>
+        <div class="field">
+          <label>URL da Foto HTTPS (opcional)</label>
+          <input type="url" name="imagem_url" placeholder="https://..." value="{{ pre_imagem }}">
+        </div>
+      </div>
+
+      <details style="background:var(--bg-input);padding:12px 14px;border-radius:12px;border:1px solid var(--border);">
+        <summary style="cursor:pointer;font-weight:650;font-size:0.86rem;">🎟️ Adicionar Cupom nesta oferta (opcional)</summary>
+        <div class="filter-grid" style="margin-top:12px;">
+          <div class="field">
+            <label>Código do Cupom</label>
+            <input type="text" name="cupom_codigo" placeholder="MELISUPERCLUB">
+          </div>
+          <div class="field">
+            <label>Tipo</label>
+            <select name="cupom_tipo">
+              <option value="percentual">Percentual (%)</option>
+              <option value="fixo">Valor Fixo (R$)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Valor Desconto</label>
+            <input type="text" name="cupom_valor" inputmode="decimal" placeholder="20">
+          </div>
+          <div class="field">
+            <label>Teto Máx (R$)</label>
+            <input type="text" name="cupom_teto" inputmode="decimal" placeholder="15,00">
+          </div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:0.83rem;">
+          <input type="checkbox" name="cupom_pix" value="1"> Cupom exclusivo para Pix
+        </label>
+      </details>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Canal de Destino</label>
+          <select name="canal_id">
+            <option value="">Todos os canais compatíveis ativos</option>
+            {% for c in canais_ativos %}
+              <option value="{{ c.pk }}">{{ c.nome }} ({{ c.get_tipo_display }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label>Ação na Fila</label>
+          <select name="modo_fila">
+            <option value="aprovar">Aprovar direto para disparo</option>
+            <option value="revisao">Deixar em Revisão (Estúdio de Copy)</option>
+          </select>
+        </div>
+        <button type="submit" class="btn btn-ok" style="height:42px;">⚡ Gerar Copy &amp; Salvar na Fila</button>
+      </div>
+    </form>
+  </section>
+{% endif %}
+{% endblock %}
+
+{% block extra_js %}
+{% if aba == 'shopee' %}
+<script>
+  let ultimasOfertasShopee = [];
+
+  function selecionarNichoShopee(kw) {
+    document.getElementById("sh-keyword").value = kw;
+    executarGarimpoShopee();
+  }
+
+  function lerFiltrosShopee() {
+    return {
+      keyword: document.getElementById("sh-keyword").value.trim(),
+      sort_type: document.getElementById("sh-sort").value,
+      preco_maximo: document.getElementById("sh-preco-max").value.trim(),
+      comissao_minima: document.getElementById("sh-comissao-min").value.trim(),
+      limite: document.getElementById("sh-limite").value,
+      canal_id: document.getElementById("sh-canal-alvo").value,
+      aprovar_direto: document.getElementById("sh-aprovar-direto").checked,
+    };
+  }
+
+  async function executarGarimpoShopee() {
+    const btn = document.getElementById("btn-garimpar-shopee");
+    const status = document.getElementById("sh-status-bar");
+    const grid = document.getElementById("sh-grid-resultados");
+    const filtros = lerFiltrosShopee();
+
+    btn.disabled = true;
+    btn.textContent = "⏳ Consultando Shopee API...";
+    status.textContent = "Buscando produtos com comissão ativa na Shopee Open API...";
+
+    try {
+      const res = await HubUI.postJson("{% url 'hub_api_garimpar_shopee' %}", filtros);
+      ultimasOfertasShopee = res.ofertas || [];
+      status.innerHTML = `Encontradas <strong>${res.total}</strong> ofertas elegíveis com comissão ativa` +
+        (res.ignorados_total ? ` (${res.ignorados_total} filtradas fora do critério).` : ".");
+
+      if (!ultimasOfertasShopee.length) {
+        grid.innerHTML = `<div class="hub-card" style="grid-column:1/-1;text-align:center;color:var(--text-muted);">Nenhuma oferta encontrada para esse filtro. Tente ampliar o preço máximo ou mudar a palavra-chave.</div>`;
+        return;
+      }
+
+      grid.innerHTML = ultimasOfertasShopee.map((item, idx) => `
+        <article class="offer-card">
+          <div class="offer-media">
+            ${item.imagem_url ? `<img src="${HubUI.escapeHtml(item.imagem_url)}" alt="" loading="lazy">` : ""}
+            <div class="offer-float-top">
+              ${item.desconto_pct >= 3 ? `<span class="badge badge-discount">-${item.desconto_pct}% OFF</span>` : `<span></span>`}
+              ${item.vendas ? `<span class="badge" style="background:rgba(15,23,42,0.82);color:#e2e8f0;">🔥 ${item.vendas} vendidos</span>` : ""}
+            </div>
+          </div>
+          <div class="offer-body">
+            <h3 class="offer-title" title="${HubUI.escapeHtml(item.titulo)}">${HubUI.escapeHtml(item.titulo_limpo || item.titulo)}</h3>
+            <div class="offer-price-box">
+              ${item.preco_original_fmt ? `<span class="price-old">R$ ${HubUI.escapeHtml(item.preco_original_fmt)}</span>` : ""}
+              <span class="price-now">R$ ${HubUI.escapeHtml(item.preco_fmt)}</span>
+            </div>
+            <div class="offer-commission-bar">
+              <span>💰 Comissão ${HubUI.escapeHtml(item.taxa_comissao)}%</span>
+              <strong>+R$ ${HubUI.escapeHtml(item.ganho_estimado_fmt)}/venda</strong>
+            </div>
+            <div style="display:flex;gap:8px;margin-top:auto;padding-top:8px;">
+              <button type="button" class="btn btn-sm btn-shopee" style="flex:1;" id="btn-card-${idx}" onclick="enviarCardShopeeFila(${idx})">
+                ⚡ Enviar p/ Fila
+              </button>
+              <a href="${HubUI.escapeHtml(item.url)}" target="_blank" rel="noopener" class="btn btn-sm" title="Ver na Shopee">↗</a>
+            </div>
+          </div>
+        </article>
+      `).join("");
+    } catch (err) {
+      status.textContent = `Falha na consulta: ${err.message}`;
+      HubUI.toast(err.message, "erro");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "🔍 Garimpar Shopee Agora";
+    }
+  }
+
+  async function enviarCardShopeeFila(idx) {
+    const item = ultimasOfertasShopee[idx];
+    if (!item) return;
+    const btn = document.getElementById(`btn-card-${idx}`);
+    const filtros = lerFiltrosShopee();
+    btn.disabled = true;
+    btn.textContent = "⏳ Gerando link + IA...";
+
+    try {
+      const res = await HubUI.postJson("{% url 'hub_api_enviar_card_fila' %}", {
+        plataforma: "shopee",
+        url: item.url,
+        anuncio_id: item.anuncio_id,
+        vendedor_id: item.vendedor_id,
+        titulo: item.titulo,
+        preco: item.preco,
+        preco_original: item.preco_original,
+        desconto_pct: item.desconto_pct,
+        taxa_comissao: item.taxa_comissao,
+        vendas: item.vendas,
+        categoria: item.categoria,
+        imagem_url: item.imagem_url,
+        canal_id: filtros.canal_id,
+        aprovar_direto: filtros.aprovar_direto,
+      });
+      btn.className = "btn btn-sm btn-ok";
+      btn.textContent = "✓ Na Fila!";
+      HubUI.toast(res.mensagem);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = "⚡ Enviar p/ Fila";
+      HubUI.toast(err.message, "erro");
+    }
+  }
+
+  async function salvarFiltroPiloto24h() {
+    const btn = document.getElementById("btn-salvar-piloto");
+    const filtros = lerFiltrosShopee();
+    btn.disabled = true;
+    try {
+      const res = await HubUI.postJson("{% url 'hub_api_salvar_regra_shopee' %}", {
+        ...filtros,
+        auto_aprovar: filtros.aprovar_direto,
+      });
+      HubUI.toast(res.mensagem);
+    } catch (err) {
+      HubUI.toast(err.message, "erro");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+</script>
+{% endif %}
+{% endblock %}

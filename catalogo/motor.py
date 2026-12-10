@@ -31,6 +31,7 @@ from .servicos import (
     _sincronizar_e_validar_prontidao,
     aprovar_publicacao,
     despachar_midia_ou_texto_telegram,
+    despachar_midia_ou_texto_whatsapp,
     enfileirar_para_curadoria,
 )
 from .telegram import (
@@ -39,6 +40,7 @@ from .telegram import (
     enviar_mensagem_telegram,
     obter_token_telegram,
 )
+from .whatsapp import ErroWhatsApp, ErroWhatsAppIncerto
 
 
 PISO_CADENCIA_SEGUNDOS = 60
@@ -244,6 +246,21 @@ def canais_mesmo_remetente(canal: CanalDestino) -> list[CanalDestino]:
 
 
 def _avaliar_transporte_canal(canal: CanalDestino, token_telegram: str | None = None) -> tuple[bool, str, str]:
+    if canal.tipo == TipoCanal.WHATSAPP:
+        if not getattr(canal, "envio_automatico_whatsapp", False):
+            return (
+                False,
+                "canal_manual",
+                f"Canal {canal.get_tipo_display().lower()} opera com envio manual assistido nesta etapa.",
+            )
+        if not canal.identificador_externo:
+            return (
+                False,
+                "whatsapp_incompleto",
+                "Selecione o grupo ou canal de WhatsApp nas configurações antes do disparo automático.",
+            )
+        return True, "", ""
+
     if canal.tipo != TipoCanal.TELEGRAM:
         return (
             False,
@@ -992,7 +1009,8 @@ def _despachar_publicacao_telegram_com_lock(
                 horario_previsto=barreira_cad,
             )
 
-        chave = obter_token_telegram() if token_telegram is None else token_telegram.strip()
+        eh_whatsapp = canal.tipo == TipoCanal.WHATSAPP
+        chave = "" if eh_whatsapp else (obter_token_telegram() if token_telegram is None else token_telegram.strip())
         pub.estado = EstadoPublicacao.ENVIO_INCERTO
         pub.envio_reservado_em = instante
         pub.tentativa_envio_em = instante
@@ -1016,19 +1034,32 @@ def _despachar_publicacao_telegram_com_lock(
         deve_carimbar = bool(canal.carimbar_marca_foto)
         marca_foto = canal.marca_efetiva_foto()
 
+    nome_transporte = "WhatsApp" if eh_whatsapp else "Telegram"
     try:
-        message_id, saiu_com_foto = despachar_midia_ou_texto_telegram(
-            chat_id=chat_id,
-            texto=texto_envio,
-            imagem_url=url_foto,
-            enviar_foto=deve_enviar_foto,
-            carimbar_marca=deve_carimbar,
-            marca_canal=marca_foto,
-            token=chave,
-            cliente_http=cliente_http,
-            cliente_imagem=cliente_imagem,
-        )
-    except ErroTelegramIncerto as exc:
+        if eh_whatsapp:
+            message_id, saiu_com_foto = despachar_midia_ou_texto_whatsapp(
+                jid=chat_id,
+                texto=texto_envio,
+                imagem_url=url_foto,
+                enviar_foto=deve_enviar_foto,
+                carimbar_marca=deve_carimbar,
+                marca_canal=marca_foto,
+                cliente_http=cliente_http,
+                cliente_imagem=cliente_imagem,
+            )
+        else:
+            message_id, saiu_com_foto = despachar_midia_ou_texto_telegram(
+                chat_id=chat_id,
+                texto=texto_envio,
+                imagem_url=url_foto,
+                enviar_foto=deve_enviar_foto,
+                carimbar_marca=deve_carimbar,
+                marca_canal=marca_foto,
+                token=chave,
+                cliente_http=cliente_http,
+                cliente_imagem=cliente_imagem,
+            )
+    except (ErroTelegramIncerto, ErroWhatsAppIncerto) as exc:
         detalhe = str(exc)[:500]
         try:
             with transaction.atomic():
@@ -1049,7 +1080,7 @@ def _despachar_publicacao_telegram_com_lock(
             codigo_motivo="erro_transporte",
             detalhe=f"{detalhe} Retida como envio incerto para conciliação.",
         )
-    except ErroTelegram as exc:
+    except (ErroTelegram, ErroWhatsApp) as exc:
         with transaction.atomic():
             pub_recusada = Publicacao.objects.select_for_update().get(pk=publicacao_id)
             if pub_recusada.envio_reservado_em == instante and not pub_recusada.id_mensagem_externa:
@@ -1098,7 +1129,7 @@ def _despachar_publicacao_telegram_com_lock(
         canal_nome=canal_nome,
         acao="enviada",
         codigo_motivo="liberada",
-        detalhe=f"Enviada ao Telegram {modo_saida} (message_id {message_id}).",
+        detalhe=f"Enviada ao {nome_transporte} {modo_saida} (message_id {message_id}).",
         horario_previsto=instante,
     )
 

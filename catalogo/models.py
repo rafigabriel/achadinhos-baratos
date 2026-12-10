@@ -65,6 +65,8 @@ class OrdenacaoColetaShopee(models.IntegerChoices):
 class EstiloMensagemCanal(models.TextChoices):
     CLASSICO = "classico", "Clássico editorial (título + preço na mesma linha)"
     DESTAQUE = "destaque", "Destaque achadinhos (gancho + blocos separados)"
+    DIRETO_RAPIDO = "direto_rapido", "Direto / Flash (gancho CAIXA ALTA + De/Por em 1 linha)"
+    VITRINE_DESCONTO = "vitrine_desconto", "Vitrine Desconto (% OFF + preço riscado + CTA)"
 
 
 BLOCOS_LAYOUT_VALIDOS = (
@@ -157,6 +159,8 @@ class OfertasQuerySet(models.QuerySet):
             nome: Subquery(historico.values(campo)[:1])
             for nome, campo in (
                 ("preco_atual", "preco"),
+                ("preco_original_atual", "preco_original"),
+                ("desconto_loja_atual", "desconto_loja_percentual"),
                 ("disponivel_atual", "disponivel"),
                 ("posicao_atual", "posicao"),
                 ("elegivel_atual", "elegivel"),
@@ -273,6 +277,20 @@ class Observacao(models.Model):
     preco = models.DecimalField(
         "preço (R$)", max_digits=12, decimal_places=2,
         validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    preco_original = models.DecimalField(
+        "preço original / riscado na loja (R$)",
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    desconto_loja_percentual = models.PositiveSmallIntegerField(
+        "desconto oficial na loja (%)",
+        null=True,
+        blank=True,
+        validators=[MaxValueValidator(99)],
     )
     disponivel = models.BooleanField("disponível")
     titulo = models.CharField("título observado", max_length=300)
@@ -430,10 +448,10 @@ class CanalDestino(models.Model):
     )
     estilo_mensagem = models.CharField(
         "estilo da mensagem",
-        max_length=20,
+        max_length=24,
         choices=EstiloMensagemCanal.choices,
         default=EstiloMensagemCanal.CLASSICO,
-        help_text="Escolha 'Destaque achadinhos' para usar gancho no topo, De/Por em linhas próprias e blocos ordenáveis.",
+        help_text="Escolha Vitrine Desconto ou Direto/Flash para usar copy de alta conversão com gancho em CAIXA ALTA.",
     )
     ordem_blocos = models.CharField(
         "ordem dos blocos (modo Destaque)",
@@ -447,7 +465,7 @@ class CanalDestino(models.Model):
     enviar_foto = models.BooleanField(
         "enviar foto do produto quando disponível",
         default=True,
-        help_text="No Telegram usa sendPhoto com legenda; se a imagem falhar ou faltar, faz fallback automático para texto.",
+        help_text="No Telegram/WhatsApp envia foto com legenda; se a imagem falhar ou faltar, faz fallback automático para texto.",
     )
     carimbar_marca_foto = models.BooleanField(
         "carimbar selo @canal na foto",
@@ -463,7 +481,17 @@ class CanalDestino(models.Model):
     usar_gancho_ia = models.BooleanField(
         "gerar gancho criativo com IA (com fallback automático)",
         default=False,
-        help_text="Usa ACHADINHOS_GEMINI_API_KEY (gemini-flash) apenas na frase inicial; preços, cupons e links permanecem travados pelo Python.",
+        help_text="Usa ACHADINHOS_GEMINI_API_KEY (gemini-flash) para frase magnética; preços, cupons e links permanecem travados pelo Python.",
+    )
+    limpar_titulo_ia = models.BooleanField(
+        "enxugar título poluído com IA",
+        default=True,
+        help_text="Remove excesso de palavras-chave repetidas preservando medidas, kit, voltagem e modelo.",
+    )
+    envio_automatico_whatsapp = models.BooleanField(
+        "disparo automático via WhatsApp Bridge",
+        default=False,
+        help_text="Quando ativo em canais de WhatsApp com grupo/canal vinculado, o motor publica automaticamente com foto e reserva durável.",
     )
 
     class Meta:
@@ -522,6 +550,8 @@ class CanalDestino(models.Model):
             return informado.lower()
         if self.tipo == TipoCanal.TELEGRAM:
             return "telegram:padrao"
+        if self.tipo == TipoCanal.WHATSAPP and self.envio_automatico_whatsapp:
+            return "whatsapp:padrao"
         return f"canal:{self.pk or self.nome}"
 
     def sub_id_shopee(self) -> str:
@@ -1162,6 +1192,7 @@ class Publicacao(models.Model):
     )
     texto_mensagem = models.TextField("mensagem preparada", blank=True)
     gancho_criativo = models.CharField("gancho de abertura", max_length=180, blank=True)
+    titulo_exibicao = models.CharField("título limpo exibido", max_length=300, blank=True)
     enviada_com_foto = models.BooleanField("enviada com foto (sendPhoto)", default=False)
     id_mensagem_externa = models.CharField(
         "ID da mensagem no canal",
@@ -1228,6 +1259,8 @@ class Publicacao(models.Model):
             "motivo_republicacao",
             "motivo_decisao",
             "texto_mensagem",
+            "gancho_criativo",
+            "titulo_exibicao",
             "id_mensagem_externa",
             "detalhe_incerteza",
         ):

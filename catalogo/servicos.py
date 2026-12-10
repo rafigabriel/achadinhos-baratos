@@ -5,7 +5,12 @@ from django.db import DatabaseError, transaction
 from django.utils import timezone
 from django.utils.timezone import is_aware
 
-from .apresentacao import ErroMidiaOferta, baixar_e_preparar_foto_oferta, gerar_gancho_oferta
+from .apresentacao import (
+    ErroMidiaOferta,
+    baixar_e_preparar_foto_oferta,
+    gerar_copy_conversao_oferta,
+    gerar_gancho_oferta,
+)
 from .cupons import CalculoCupom, selecionar_melhor_cupom
 from .curadoria import (
     analisar_sinais_oferta,
@@ -37,6 +42,15 @@ from .telegram import (
     enviar_mensagem_telegram,
     obter_token_telegram,
 )
+from .whatsapp import (
+    LIMITE_LEGENDA_FOTO_WHATSAPP,
+    ErroWhatsApp,
+    ErroWhatsAppDefinitivo,
+    ErroWhatsAppIncerto,
+    editar_mensagem_whatsapp,
+    enviar_foto_whatsapp,
+    enviar_mensagem_whatsapp,
+)
 
 
 PLACEHOLDER_LINK = "[vincule o link oficial de afiliado]"
@@ -60,7 +74,8 @@ def _validar_instante_opcional(instante, campo):
 @transaction.atomic
 def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titulo, categoria,
                          url, observado_em, preco, disponivel, posicao=None, elegivel=None,
-                         imagem_url="", taxa_comissao=None, vendas=None):
+                         imagem_url="", taxa_comissao=None, vendas=None,
+                         preco_original=None, desconto_loja_percentual=None):
     """Registra uma amostra e devolve (observação, criada). O instante identifica repetições."""
     if not isinstance(observado_em, datetime) or not is_aware(observado_em):
         raise ValidationError("A data da observação deve incluir o fuso horário.")
@@ -70,6 +85,11 @@ def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titul
         raise ValidationError("Informe a posição como número inteiro positivo.")
     if vendas is not None and (type(vendas) is not int or vendas < 0):
         raise ValidationError("Informe as vendas acumuladas como número inteiro não negativo.")
+    if preco_original is not None and preco_original <= preco:
+        preco_original = None
+    if desconto_loja_percentual is not None:
+        if type(desconto_loja_percentual) is not int or not (1 <= desconto_loja_percentual <= 99):
+            desconto_loja_percentual = None
     identidade = dict(plataforma=plataforma, anuncio_id=anuncio_id, vendedor_id=vendedor_id,
                       variante=variante)
     metadados = dict(titulo=titulo, categoria=categoria, url=url)
@@ -87,6 +107,8 @@ def registrar_observacao(*, plataforma, anuncio_id, vendedor_id, variante, titul
         oferta=oferta,
         observado_em=observado_em,
         preco=preco,
+        preco_original=preco_original,
+        desconto_loja_percentual=desconto_loja_percentual,
         disponivel=disponivel,
         posicao=posicao,
         elegivel=elegivel,
@@ -198,19 +220,64 @@ def registrar_link_afiliado(
     return candidato, True
 
 
-def _resolver_gancho_canal(oferta: Oferta, obs_atual, canal: CanalDestino, gancho_atual: str = "", *, regerar: bool = False) -> str:
-    if getattr(canal, "estilo_mensagem", EstiloMensagemCanal.CLASSICO) != EstiloMensagemCanal.DESTAQUE:
-        return ""
+def _resolver_copy_canal(
+    oferta: Oferta,
+    obs_atual,
+    canal: CanalDestino,
+    gancho_atual: str = "",
+    titulo_atual: str = "",
+    *,
+    regerar: bool = False,
+    forcar_ia: bool | None = None,
+) -> tuple[str, str]:
+    estilo = getattr(canal, "estilo_mensagem", EstiloMensagemCanal.CLASSICO)
+    usar_ia = bool(getattr(canal, "usar_gancho_ia", False)) if forcar_ia is None else bool(forcar_ia)
+    if estilo in {EstiloMensagemCanal.DIRETO_RAPIDO, EstiloMensagemCanal.VITRINE_DESCONTO}:
+        if gancho_atual and titulo_atual and not regerar:
+            return gancho_atual, titulo_atual
+        copy_conv = gerar_copy_conversao_oferta(
+            titulo=obs_atual.titulo,
+            categoria=obs_atual.categoria,
+            anuncio_id=oferta.anuncio_id,
+            usar_ia=usar_ia,
+            limpar_titulo=bool(getattr(canal, "limpar_titulo_ia", True)),
+        )
+        g_final = copy_conv.gancho if (regerar or not gancho_atual) else gancho_atual
+        t_final = copy_conv.titulo_limpo if (regerar or not titulo_atual) else titulo_atual
+        return g_final, t_final
+
+    if estilo != EstiloMensagemCanal.DESTAQUE:
+        return "", ""
     if "gancho" not in canal.blocos_layout_efetivos():
-        return ""
+        return "", ""
     if gancho_atual and not regerar:
-        return gancho_atual
-    return gerar_gancho_oferta(
-        titulo=obs_atual.titulo,
-        categoria=obs_atual.categoria,
-        anuncio_id=oferta.anuncio_id,
-        usar_ia=bool(getattr(canal, "usar_gancho_ia", False)),
+        return gancho_atual, ""
+    return (
+        gerar_gancho_oferta(
+            titulo=obs_atual.titulo,
+            categoria=obs_atual.categoria,
+            anuncio_id=oferta.anuncio_id,
+            usar_ia=usar_ia,
+        ),
+        "",
     )
+
+
+def _resolver_gancho_canal(
+    oferta: Oferta,
+    obs_atual,
+    canal: CanalDestino,
+    gancho_atual: str = "",
+    *,
+    regerar: bool = False,
+) -> str:
+    return _resolver_copy_canal(
+        oferta,
+        obs_atual,
+        canal,
+        gancho_atual=gancho_atual,
+        regerar=regerar,
+    )[0]
 
 
 def despachar_midia_ou_texto_telegram(
@@ -263,6 +330,61 @@ def despachar_midia_ou_texto_telegram(
     msg_id = enviar_mensagem_telegram(
         chat_id=chat_id,
         texto=texto,
+        token=token,
+        cliente_http=cliente_http,
+    )
+    return msg_id, False
+
+
+def despachar_midia_ou_texto_whatsapp(
+    *,
+    jid: str,
+    texto: str,
+    imagem_url: str,
+    enviar_foto: bool,
+    carimbar_marca: bool,
+    marca_canal: str,
+    base_url: str | None = None,
+    token: str | None = None,
+    cliente_http=None,
+    cliente_imagem=None,
+) -> tuple[str, bool]:
+    """Envia foto carimbada com legenda no WhatsApp; cai para texto se download/imagem falhar."""
+    url_img = (imagem_url or "").strip()
+    if enviar_foto and url_img and len(texto) <= LIMITE_LEGENDA_FOTO_WHATSAPP:
+        foto_pronta: bytes | None = None
+        try:
+            foto_pronta = baixar_e_preparar_foto_oferta(
+                url_img,
+                marca=marca_canal,
+                aplicar_carimbo=carimbar_marca,
+                cliente_http=cliente_imagem,
+            )
+        except ErroMidiaOferta:
+            foto_pronta = None
+
+        if foto_pronta:
+            try:
+                msg_id = enviar_foto_whatsapp(
+                    jid=jid,
+                    foto_bytes=foto_pronta,
+                    legenda=texto,
+                    base_url=base_url,
+                    token=token,
+                    cliente_http=cliente_http,
+                )
+                return msg_id, True
+            except ErroWhatsAppDefinitivo as exc:
+                texto_erro = str(exc).lower()
+                if any(termo in texto_erro for termo in ("imagem", "image", "media", "legenda", "caption")):
+                    pass
+                else:
+                    raise
+
+    msg_id = enviar_mensagem_whatsapp(
+        jid=jid,
+        texto=texto,
+        base_url=base_url,
         token=token,
         cliente_http=cliente_http,
     )
@@ -338,7 +460,7 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
         categoria_atual=obs_atual.categoria,
         agora=instante,
     )
-    gancho = _resolver_gancho_canal(oferta_travada, obs_atual, canal)
+    gancho, titulo_exib = _resolver_copy_canal(oferta_travada, obs_atual, canal)
     texto = montar_mensagem_oferta(
         oferta_travada,
         link_ativo,
@@ -346,6 +468,7 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
         analise=analise,
         calculo_cupom=calculo,
         gancho_criativo=gancho,
+        titulo_exibicao=titulo_exib,
         agora=instante,
         placeholder_link=PLACEHOLDER_LINK,
     )
@@ -358,6 +481,7 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
         preco_referencia=obs_atual.preco,
         motivo_selecao=analise.motivo_selecao,
         gancho_criativo=gancho,
+        titulo_exibicao=titulo_exib,
         texto_mensagem=texto,
         criada_em=instante,
     )
@@ -368,7 +492,13 @@ def enfileirar_para_curadoria(*, oferta, canal, busca_origem=None, criada_em=Non
 
 
 @transaction.atomic
-def atualizar_rascunho_publicacao(publicacao: Publicacao, *, agora=None) -> Publicacao:
+def atualizar_rascunho_publicacao(
+    publicacao: Publicacao,
+    *,
+    agora=None,
+    forcar_ia: bool | None = None,
+    estilo_override: str | None = None,
+) -> Publicacao:
     """Recalcula preço de referência, cupom elegível, motivo verificável e mensagem padrão."""
     instante = _validar_instante_opcional(agora, "criada_em")
     pub = (
@@ -379,6 +509,9 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao, *, agora=None) -> Publ
     _verificar_sem_reserva(pub)
     if pub.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
         raise ValidationError("Só é possível regerar a mensagem de ofertas em revisão ou aprovadas.")
+
+    if estilo_override and estilo_override in set(EstiloMensagemCanal.values):
+        pub.canal.estilo_mensagem = estilo_override
 
     analise = analisar_sinais_oferta(pub.oferta)
     if analise.ultima_observacao is None:
@@ -393,12 +526,21 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao, *, agora=None) -> Publ
         cupom_preferido=pub.cupom if pub.cupom_id else None,
         agora=instante,
     )
-    gancho = _resolver_gancho_canal(pub.oferta, obs_atual, pub.canal, pub.gancho_criativo, regerar=True)
+    gancho, titulo_exib = _resolver_copy_canal(
+        pub.oferta,
+        obs_atual,
+        pub.canal,
+        pub.gancho_criativo,
+        pub.titulo_exibicao,
+        regerar=True,
+        forcar_ia=forcar_ia,
+    )
     pub.link_afiliado = link_ativo
     pub.preco_referencia = obs_atual.preco
     _aplicar_calculo_cupom_em_publicacao(pub, calculo)
     pub.motivo_selecao = analise.motivo_selecao
     pub.gancho_criativo = gancho
+    pub.titulo_exibicao = titulo_exib
     pub.texto_mensagem = montar_mensagem_oferta(
         pub.oferta,
         link_ativo,
@@ -406,6 +548,7 @@ def atualizar_rascunho_publicacao(publicacao: Publicacao, *, agora=None) -> Publ
         analise=analise,
         calculo_cupom=calculo,
         gancho_criativo=gancho,
+        titulo_exibicao=titulo_exib,
         agora=instante,
         placeholder_link=PLACEHOLDER_LINK,
     )
@@ -446,8 +589,8 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
         pub.preco_referencia = diag.ultima_observacao.preco
         _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
         pub.motivo_selecao = analise_sync.motivo_selecao
-        pub.gancho_criativo = _resolver_gancho_canal(
-            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo
+        pub.gancho_criativo, pub.titulo_exibicao = _resolver_copy_canal(
+            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo, pub.titulo_exibicao
         )
         if texto_mensagem is None:
             pub.texto_mensagem = montar_mensagem_oferta(
@@ -457,6 +600,7 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
                 analise=analise_sync,
                 calculo_cupom=diag.calculo_cupom,
                 gancho_criativo=pub.gancho_criativo,
+                titulo_exibicao=pub.titulo_exibicao,
                 agora=instante,
                 placeholder_link=PLACEHOLDER_LINK,
             )
@@ -466,8 +610,8 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
     if texto_mensagem is not None:
         pub.texto_mensagem = texto_mensagem
     elif not pub.texto_mensagem and diag.ultima_observacao is not None:
-        pub.gancho_criativo = _resolver_gancho_canal(
-            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo
+        pub.gancho_criativo, pub.titulo_exibicao = _resolver_copy_canal(
+            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo, pub.titulo_exibicao
         )
         pub.texto_mensagem = montar_mensagem_oferta(
             pub.oferta,
@@ -475,6 +619,7 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
             canal=pub.canal,
             calculo_cupom=diag.calculo_cupom,
             gancho_criativo=pub.gancho_criativo,
+            titulo_exibicao=pub.titulo_exibicao,
             agora=instante,
         )
     elif pub.link_afiliado_id and PLACEHOLDER_LINK in pub.texto_mensagem:
@@ -488,8 +633,8 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
         pub.preco_referencia = diag.ultima_observacao.preco
         _aplicar_calculo_cupom_em_publicacao(pub, diag.calculo_cupom)
         pub.motivo_selecao = analise.motivo_selecao
-        pub.gancho_criativo = _resolver_gancho_canal(
-            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo
+        pub.gancho_criativo, pub.titulo_exibicao = _resolver_copy_canal(
+            pub.oferta, diag.ultima_observacao, pub.canal, pub.gancho_criativo, pub.titulo_exibicao
         )
         pub.texto_mensagem = montar_mensagem_oferta(
             pub.oferta,
@@ -498,6 +643,7 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
             analise=analise,
             calculo_cupom=diag.calculo_cupom,
             gancho_criativo=pub.gancho_criativo,
+            titulo_exibicao=pub.titulo_exibicao,
             agora=instante,
             placeholder_link=PLACEHOLDER_LINK,
         )
@@ -511,6 +657,7 @@ def _sincronizar_e_validar_prontidao(pub: Publicacao, *, texto_mensagem=None, ag
                 "codigo_cupom_aplicado",
                 "motivo_selecao",
                 "gancho_criativo",
+                "titulo_exibicao",
                 "link_afiliado",
                 "texto_mensagem",
             ]
@@ -719,6 +866,160 @@ def publicar_no_telegram(
     return pub_final, True
 
 
+def publicar_no_whatsapp(
+    publicacao: Publicacao,
+    *,
+    base_url: str | None = None,
+    token: str | None = None,
+    cliente_http=None,
+    cliente_imagem=None,
+    agora=None,
+) -> tuple[Publicacao, bool]:
+    """Reserva duravelmente no SQLite antes de disparar na ponte local do WhatsApp."""
+    instante = _validar_instante_opcional(agora, "publicada_em")
+    motivo_devolucao = ""
+    with transaction.atomic(durable=True):
+        pub = (
+            Publicacao.objects.select_for_update()
+            .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
+            .get(pk=publicacao.pk)
+        )
+        if pub.estado in {EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA} or pub.id_mensagem_externa:
+            if pub.estado not in {EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA}:
+                pub.estado = EstadoPublicacao.PUBLICADA
+                pub.publicada_em = pub.publicada_em or instante
+                pub.envio_reservado_em = None
+                pub.detalhe_incerteza = ""
+                pub.save(update_fields=["estado", "publicada_em", "envio_reservado_em", "detalhe_incerteza"])
+            return pub, False
+        _verificar_sem_reserva(pub)
+        if pub.canal.tipo != TipoCanal.WHATSAPP:
+            raise ValidationError("Este canal não é do tipo WhatsApp.")
+        diag, motivo_devolucao = _sincronizar_e_validar_prontidao(pub, agora=instante)
+        if not motivo_devolucao:
+            if diag.bloqueios:
+                raise ValidationError(list(diag.bloqueios))
+            if not pub.canal.identificador_externo:
+                raise ValidationError(
+                    "Selecione o grupo ou canal de WhatsApp (JID @g.us ou @newsletter) nas configurações do canal antes de disparar."
+                )
+            pub.estado = EstadoPublicacao.ENVIO_INCERTO
+            pub.envio_reservado_em = instante
+            pub.tentativa_envio_em = instante
+            pub.detalhe_incerteza = (
+                "Envio WhatsApp reservado e em andamento; se houve interrupção, confira o grupo antes de conciliar."
+            )
+            pub.motivo_republicacao = diag.motivo_republicacao
+            pub.full_clean()
+            pub.save()
+            jid = pub.canal.identificador_externo
+            texto_envio = pub.texto_mensagem
+            motivo_repub = diag.motivo_republicacao
+            url_foto = (
+                (diag.ultima_observacao.imagem_url if diag.ultima_observacao else "")
+                or pub.oferta.imagem_url
+            )
+            deve_enviar_foto = bool(pub.canal.enviar_foto)
+            deve_carimbar = bool(pub.canal.carimbar_marca_foto)
+            marca_foto = pub.canal.marca_efetiva_foto()
+
+    if motivo_devolucao:
+        raise ValidationError(motivo_devolucao)
+
+    try:
+        message_id, saiu_com_foto = despachar_midia_ou_texto_whatsapp(
+            jid=jid,
+            texto=texto_envio,
+            imagem_url=url_foto,
+            enviar_foto=deve_enviar_foto,
+            carimbar_marca=deve_carimbar,
+            marca_canal=marca_foto,
+            base_url=base_url,
+            token=token,
+            cliente_http=cliente_http,
+            cliente_imagem=cliente_imagem,
+        )
+    except ErroWhatsAppIncerto as exc:
+        detalhe = str(exc)[:500]
+        try:
+            with transaction.atomic():
+                pub_incerta = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
+                if pub_incerta.envio_reservado_em == instante:
+                    pub_incerta.estado = EstadoPublicacao.ENVIO_INCERTO
+                    pub_incerta.detalhe_incerteza = detalhe
+                    pub_incerta.save(update_fields=["estado", "detalhe_incerteza"])
+        except DatabaseError:
+            pass
+        raise ValidationError(
+            f"{detalhe} A publicação ficou retida como envio incerto para impedir duplicidade no grupo."
+        ) from None
+    except ErroWhatsApp as exc:
+        with transaction.atomic():
+            pub_recusada = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
+            if pub_recusada.envio_reservado_em == instante and not pub_recusada.id_mensagem_externa:
+                pub_recusada.estado = EstadoPublicacao.APROVADA
+                pub_recusada.envio_reservado_em = None
+                pub_recusada.detalhe_incerteza = ""
+                pub_recusada.save(update_fields=["estado", "envio_reservado_em", "detalhe_incerteza"])
+        raise ValidationError(str(exc)) from None
+
+    try:
+        with transaction.atomic():
+            pub_final = Publicacao.objects.select_for_update().get(pk=publicacao.pk)
+            if pub_final.envio_reservado_em != instante:
+                raise ValidationError(
+                    f"A reserva mudou durante o envio. Confira a mensagem {message_id} no WhatsApp antes de conciliar."
+                )
+            pub_final.id_mensagem_externa = str(message_id)
+            pub_final.enviada_com_foto = saiu_com_foto
+            pub_final.estado = EstadoPublicacao.PUBLICADA
+            pub_final.publicada_em = instante
+            pub_final.envio_reservado_em = None
+            pub_final.detalhe_incerteza = ""
+            pub_final.motivo_republicacao = motivo_repub
+            pub_final.save(
+                update_fields=[
+                    "id_mensagem_externa",
+                    "enviada_com_foto",
+                    "estado",
+                    "publicada_em",
+                    "envio_reservado_em",
+                    "detalhe_incerteza",
+                    "motivo_republicacao",
+                ]
+            )
+    except DatabaseError:
+        raise ValidationError(
+            f"Confirmação local falhou após o envio. Confira a mensagem {message_id} no grupo e concilie a publicação."
+        ) from None
+    return pub_final, True
+
+
+def publicar_automatico_canal(
+    publicacao: Publicacao,
+    *,
+    agora=None,
+    cliente_http=None,
+    cliente_imagem=None,
+) -> tuple[Publicacao, bool]:
+    """Despacha automaticamente pelo transporte do canal (Telegram ou WhatsApp Bridge)."""
+    if publicacao.canal.tipo == TipoCanal.TELEGRAM:
+        return publicar_no_telegram(
+            publicacao,
+            cliente_http=cliente_http,
+            cliente_imagem=cliente_imagem,
+            agora=agora,
+        )
+    if publicacao.canal.tipo == TipoCanal.WHATSAPP:
+        return publicar_no_whatsapp(
+            publicacao,
+            cliente_http=cliente_http,
+            cliente_imagem=cliente_imagem,
+            agora=agora,
+        )
+    raise ValidationError("Este tipo de canal não possui transporte automático.")
+
+
 @transaction.atomic
 def confirmar_envio_incerto(
     publicacao: Publicacao,
@@ -868,6 +1169,9 @@ def encerrar_publicacao(
         chat_id = pub.canal.identificador_externo
         msg_id = pub.id_mensagem_externa
         eh_telegram = pub.canal.tipo == TipoCanal.TELEGRAM
+        eh_whatsapp_auto = (
+            pub.canal.tipo == TipoCanal.WHATSAPP and bool(pub.canal.envio_automatico_whatsapp)
+        )
         eh_foto = bool(pub.enviada_com_foto)
 
     if atualizar_telegram and eh_telegram and msg_id:
@@ -890,6 +1194,17 @@ def encerrar_publicacao(
                 )
         except ErroTelegram as exc:
             raise ValidationError(str(exc)) from None
+    elif atualizar_telegram and eh_whatsapp_auto and msg_id and not eh_foto:
+        try:
+            editar_mensagem_whatsapp(
+                jid=chat_id,
+                message_id=msg_id,
+                texto=texto_atualizado,
+                cliente_http=cliente_http,
+            )
+        except ErroWhatsApp:
+            # No WhatsApp a janela de edição é de ~15 min; encerra no banco sem falhar caso tenha expirado.
+            pass
 
     with transaction.atomic():
         pub_final = Publicacao.objects.select_for_update().get(pk=publicacao.pk)

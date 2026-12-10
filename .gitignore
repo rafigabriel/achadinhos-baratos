@@ -6,3 +6,5 @@ __pycache__/
 .env
 .env.*
 !.env.example
+.whatsapp_session/
+whatsapp_bridge/node_modules/

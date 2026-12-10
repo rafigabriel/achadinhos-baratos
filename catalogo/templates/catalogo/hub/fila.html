@@ -1,0 +1,393 @@
+{% extends "catalogo/hub/base_hub.html" %}
+{% block title %}Fila &amp; Estúdio de Copy IA{% endblock %}
+{% block page_title %}Fila &amp; Estúdio de Copy IA{% endblock %}
+{% block page_subtitle %}Revise, gere ganchos criativos com Gemini IA, visualize na bolha real de WhatsApp e dispare em 1 clique.{% endblock %}
+
+{% block content %}
+<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px;">
+  <div class="hub-tabs" style="margin-bottom:0;border-bottom:none;padding-bottom:0;">
+    <a href="?aba=em_revisao&canal={{ canal_filtro }}&plataforma={{ plat_filtro }}" class="{% if aba == 'em_revisao' %}active{% endif %}">
+      📝 Em Revisão ({{ contagens_abas.em_revisao }})
+    </a>
+    <a href="?aba=aprovada&canal={{ canal_filtro }}&plataforma={{ plat_filtro }}" class="{% if aba == 'aprovada' %}active{% endif %}">
+      ⚡ Fila Pronta ({{ contagens_abas.aprovada }})
+    </a>
+    <a href="?aba=publicada&canal={{ canal_filtro }}&plataforma={{ plat_filtro }}" class="{% if aba == 'publicada' %}active{% endif %}">
+      ✅ Enviadas ({{ contagens_abas.publicada }})
+    </a>
+    {% if contagens_abas.envio_incerto %}
+      <a href="?aba=envio_incerto" class="{% if aba == 'envio_incerto' %}active{% endif %}" style="border-color:var(--danger);color:#fca5a5;">
+        ⚠️ Conferir ({{ contagens_abas.envio_incerto }})
+      </a>
+    {% endif %}
+  </div>
+
+  <form method="get" style="display:flex;gap:8px;flex-wrap:wrap;">
+    <input type="hidden" name="aba" value="{{ aba }}">
+    <select name="canal" onchange="this.form.submit()" style="padding:7px 11px;border-radius:9px;background:var(--bg-surface);color:var(--text-main);border:1px solid var(--border-strong);">
+      <option value="">Todos os canais</option>
+      {% for c in canais_todos %}
+        <option value="{{ c.pk }}" {% if canal_filtro == c.pk|stringformat:'s' %}selected{% endif %}>{{ c.nome }}</option>
+      {% endfor %}
+    </select>
+    <select name="plataforma" onchange="this.form.submit()" style="padding:7px 11px;border-radius:9px;background:var(--bg-surface);color:var(--text-main);border:1px solid var(--border-strong);">
+      <option value="">Todas as lojas</option>
+      <option value="shopee" {% if plat_filtro == 'shopee' %}selected{% endif %}>Shopee</option>
+      <option value="mercado_livre" {% if plat_filtro == 'mercado_livre' %}selected{% endif %}>Mercado Livre</option>
+    </select>
+  </form>
+</div>
+
+{% for item in itens_fila %}
+  {% with pub=item.pub diag=item.diag %}
+  <article class="hub-card" style="margin-bottom:16px;">
+    <div style="display:grid;grid-template-columns:minmax(0, 1.25fr) minmax(280px, 0.9fr);gap:20px;align-items:start;">
+      <!-- Coluna Esquerda: Detalhes + Ações -->
+      <div>
+        <div style="display:flex;gap:14px;align-items:flex-start;">
+          {% if pub.oferta.imagem_url %}
+            <img src="{{ pub.oferta.imagem_url }}" alt="" style="width:76px;height:76px;border-radius:12px;object-fit:cover;border:1px solid var(--border);flex-shrink:0;">
+          {% endif %}
+          <div style="min-width:0;flex:1;">
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;">
+              <span class="badge {% if pub.oferta.plataforma == 'shopee' %}badge-shopee{% else %}badge-ml{% endif %}">{{ pub.oferta.get_plataforma_display }}</span>
+              <span class="badge {% if pub.canal.tipo == 'whatsapp' %}badge-wa{% else %}badge-tg{% endif %}">
+                {% if pub.canal.tipo == 'whatsapp' %}💬{% else %}✈️{% endif %} {{ pub.canal.nome }}
+              </span>
+              {% if pub.codigo_cupom_aplicado %}
+                <span class="badge badge-ok">🎟️ {{ pub.codigo_cupom_aplicado }}</span>
+              {% endif %}
+              <span class="badge badge-ia">{{ pub.canal.get_estilo_mensagem_display }}</span>
+            </div>
+            <h3 style="margin:0 0 6px;font-size:1rem;font-weight:700;">{{ pub.titulo_exibicao|default:pub.oferta.titulo }}</h3>
+            <div style="font-size:0.86rem;color:var(--text-muted);">
+              {% if item.preco_de %}
+                De <s>R$ {{ item.preco_de }}</s> por <strong style="color:#34d399;font-size:1rem;">R$ {{ pub.preco_efetivo }}</strong>
+              {% else %}
+                <strong style="color:#34d399;font-size:1rem;">R$ {{ pub.preco_efetivo }}</strong>
+              {% endif %}
+              {% if pub.link_afiliado %}
+                · <a href="{{ pub.link_afiliado.url_afiliado }}" target="_blank" rel="noopener" style="color:#93c5fd;">{{ pub.link_afiliado.url_afiliado }}</a>
+              {% endif %}
+            </div>
+          </div>
+        </div>
+
+        {% if diag and diag.bloqueios %}
+          <div class="hub-alert warning" style="margin-top:12px;margin-bottom:0;padding:10px 12px;font-size:0.81rem;">
+            <strong>Pendências antes do envio:</strong>
+            {% for b in diag.bloqueios %}<div>• {{ b }}</div>{% endfor %}
+          </div>
+        {% endif %}
+
+        {% if pub.estado == 'envio_incerto' %}
+          <div class="hub-alert error" style="margin-top:12px;margin-bottom:0;font-size:0.82rem;">
+            <strong>Envio incerto:</strong> {{ pub.detalhe_incerteza|default:"Confira no grupo se a mensagem saiu antes de liberar reenvio." }}
+          </div>
+        {% endif %}
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;">
+          {% if pub.estado == 'em_revisao' or pub.estado == 'aprovada' %}
+            <button
+              type="button"
+              class="btn btn-sm btn-ia"
+              data-pub-id="{{ pub.pk }}"
+              data-titulo="{{ pub.oferta.titulo }}"
+              data-canal="{{ pub.canal.nome }}"
+              data-estilo="{{ pub.canal.estilo_mensagem }}"
+              data-imagem="{{ pub.oferta.imagem_url }}"
+              data-preco-original="{{ item.preco_original_obs }}"
+              data-marca="{% if pub.canal.carimbar_marca_foto %}{{ item.marca_foto }}{% endif %}"
+              data-texto="{{ pub.texto_mensagem }}"
+              onclick="abrirEstudioCopy(this)"
+            >
+              ✨ Editar Copy / Gemini IA
+            </button>
+          {% endif %}
+
+          {% if pub.estado == 'em_revisao' %}
+            {% if pub.link_afiliado_id %}
+              <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="aprovar_pub">
+                <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button type="submit" class="btn btn-sm btn-ok">✓ Aprovar p/ Fila</button>
+              </form>
+              {% if pub.canal.tipo == 'telegram' or pub.canal.envio_automatico_whatsapp %}
+                <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+                  {% csrf_token %}
+                  <input type="hidden" name="acao" value="disparar_agora">
+                  <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                  <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                  <button type="submit" class="btn btn-sm btn-primary">🚀 Aprovar &amp; Disparar Agora</button>
+                </form>
+              {% endif %}
+            {% endif %}
+            <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="descartar_pub">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="btn btn-sm btn-danger-ghost">✕ Descartar</button>
+            </form>
+
+          {% elif pub.estado == 'aprovada' %}
+            {% if pub.canal.tipo == 'telegram' or pub.canal.envio_automatico_whatsapp %}
+              <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="disparar_agora">
+                <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button type="submit" class="btn btn-sm btn-primary">🚀 Disparar Agora</button>
+              </form>
+            {% else %}
+              <button type="button" class="btn btn-sm btn-wa" onclick="copiarTextoCard({{ pub.pk }})">📋 Copiar p/ WhatsApp</button>
+              <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="confirmar_manual">
+                <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                <input type="hidden" name="next" value="{{ request.get_full_path }}">
+                <button type="submit" class="btn btn-sm btn-ok">✓ Marcar como Enviada</button>
+              </form>
+            {% endif %}
+            <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="voltar_revisao">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="btn btn-sm">↩ Voltar p/ Revisão</button>
+            </form>
+
+          {% elif pub.estado == 'publicada' %}
+            <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="encerrar_pub">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="btn btn-sm btn-danger-ghost">🛑 Encerrar Oferta</button>
+            </form>
+
+          {% elif pub.estado == 'envio_incerto' %}
+            <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="confirmar_incerto">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="btn btn-sm btn-ok">✓ Saiu no Grupo</button>
+            </form>
+            <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="liberar_incerto">
+              <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+              <input type="hidden" name="next" value="{{ request.get_full_path }}">
+              <button type="submit" class="btn btn-sm btn-warn">↻ Não Saiu (Liberar Reenvio)</button>
+            </form>
+          {% endif %}
+        </div>
+      </div>
+
+      <!-- Coluna Direita: Mini Preview em Bolha WhatsApp -->
+      <div class="wa-phone-mockup">
+        <div class="wa-bubble" style="max-width:100%;">
+          <div class="wa-bubble-text" id="preview-card-{{ pub.pk }}" data-raw="{{ pub.texto_mensagem }}">{{ pub.texto_mensagem }}</div>
+          <div class="wa-bubble-meta">18:45 ✓✓</div>
+        </div>
+      </div>
+    </div>
+  </article>
+  {% endwith %}
+{% empty %}
+  <div class="hub-card" style="text-align:center;padding:40px 20px;color:var(--text-muted);">
+    Nenhuma publicação encontrada nesta aba.<br>
+    <a href="{% url 'hub_garimpo' %}" class="btn btn-shopee" style="margin-top:14px;">🔍 Ir para Garimpo de Ofertas</a>
+  </div>
+{% endfor %}
+
+<!-- Modal Estúdio de Copy IA + Preview WhatsApp Completo -->
+<div class="hub-modal-backdrop" id="modal-estudio-copy">
+  <div class="hub-modal">
+    <div class="hub-card-header">
+      <div>
+        <h2 class="hub-card-title">✨ Estúdio de Copywriting &amp; Gemini IA</h2>
+        <p id="est-subtitulo" style="margin:2px 0 0;font-size:0.82rem;color:var(--text-muted);"></p>
+      </div>
+      <button type="button" class="btn btn-sm" onclick="fecharEstudioCopy()">✕ Fechar</button>
+    </div>
+
+    <div class="grid-2">
+      <!-- Controles & Editor -->
+      <div style="display:flex;flex-direction:column;gap:12px;">
+        <div class="filter-grid">
+          <div class="field">
+            <label>Template Visual da Mensagem</label>
+            <select id="est-estilo">
+              <option value="vitrine_desconto">Vitrine Desconto (% OFF + De/Por + CTA)</option>
+              <option value="direto_rapido">Direto / Flash (Estilo Lobão enxuto)</option>
+              <option value="destaque">Destaque por Blocos</option>
+              <option value="classico">Clássico Editorial</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Preço "De" Riscado (R$)</label>
+            <input type="text" id="est-preco-original" inputmode="decimal" placeholder="Auto Shopee ou ex: 89,90">
+          </div>
+          <div class="field">
+            <label>Cupom Aplicado</label>
+            <select id="est-cupom">
+              <option value="">Automático (melhor cupom elegível)</option>
+              <option value="nenhum">Sem cupom</option>
+              {% for cp in cupons_vigentes %}
+                <option value="{{ cp.pk }}">{{ cp.codigo|default:cp.nome }} ({{ cp.get_plataforma_display }})</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:0.8rem;color:var(--text-secondary);">
+            <input type="checkbox" id="est-salvar-estilo" checked> Tornar este template padrão do canal
+          </label>
+          <button type="button" class="btn btn-sm btn-ia" id="btn-regerar-gemini" onclick="regerarComGemini()">
+            ✨ Gerar Nova Copy com Gemini IA
+          </button>
+        </div>
+
+        <div class="field">
+          <label>Texto Final da Oferta (use *negrito* e ~riscado~ no WhatsApp)</label>
+          <textarea id="est-textarea" rows="12" oninput="atualizarBolhaEstudio()"></textarea>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+          <button type="button" class="btn" onclick="salvarTextoEstudio('salvar')">💾 Só Salvar</button>
+          <button type="button" class="btn btn-ok" onclick="salvarTextoEstudio('aprovar')">✓ Salvar &amp; Aprovar</button>
+          <button type="button" class="btn btn-primary" onclick="salvarTextoEstudio('disparar')">🚀 Salvar &amp; Disparar Agora</button>
+        </div>
+      </div>
+
+      <!-- Simulador de Celular WhatsApp ao Vivo -->
+      <div>
+        <div style="font-size:0.78rem;font-weight:700;color:var(--text-muted);margin-bottom:8px;text-transform:uppercase;">
+          📱 Simulação Real no WhatsApp
+        </div>
+        <div class="wa-phone-mockup">
+          <div class="wa-phone-header">
+            <div class="wa-avatar">🛍️</div>
+            <div>
+              <div id="est-wa-canal" style="font-weight:700;font-size:0.9rem;">Grupo VIP Achadinhos</div>
+              <div style="font-size:0.72rem;color:#8696a0;">online · disparo automático</div>
+            </div>
+          </div>
+          <div class="wa-bubble">
+            <div class="wa-bubble-photo-wrap" id="est-foto-wrap" style="display:none;">
+              <img id="est-foto-img" src="" alt="">
+              <span class="wa-watermark-pill" id="est-foto-marca" style="display:none;"></span>
+            </div>
+            <div class="wa-bubble-text" id="est-wa-texto"></div>
+            <div class="wa-bubble-meta">agora ✓✓</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  let pubEstudioId = null;
+
+  // Formata todos os mini-previews com Markdown de WhatsApp ao carregar
+  document.querySelectorAll("[id^='preview-card-']").forEach((el) => {
+    el.innerHTML = HubUI.formatarMarkdownWhatsApp(el.getAttribute("data-raw") || el.textContent);
+  });
+
+  function copiarTextoCard(pubId) {
+    const el = document.getElementById(`preview-card-${pubId}`);
+    if (!el) return;
+    navigator.clipboard.writeText(el.getAttribute("data-raw") || "").then(() => {
+      HubUI.toast("Mensagem copiada para a área de transferência!");
+    });
+  }
+
+  function abrirEstudioCopy(btn) {
+    pubEstudioId = btn.dataset.pubId;
+    document.getElementById("est-subtitulo").textContent = `${btn.dataset.canal} · ${btn.dataset.titulo}`;
+    document.getElementById("est-wa-canal").textContent = btn.dataset.canal;
+    document.getElementById("est-estilo").value = btn.dataset.estilo || "vitrine_desconto";
+    document.getElementById("est-preco-original").value = (btn.dataset.precoOriginal || "").replace(".", ",");
+    document.getElementById("est-textarea").value = btn.dataset.texto || "";
+
+    const imgUrl = btn.dataset.imagem || "";
+    const marca = btn.dataset.marca || "";
+    const fotoWrap = document.getElementById("est-foto-wrap");
+    const marcaEl = document.getElementById("est-foto-marca");
+    if (imgUrl) {
+      document.getElementById("est-foto-img").src = imgUrl;
+      fotoWrap.style.display = "block";
+      if (marca) {
+        marcaEl.textContent = marca;
+        marcaEl.style.display = "inline-block";
+      } else {
+        marcaEl.style.display = "none";
+      }
+    } else {
+      fotoWrap.style.display = "none";
+    }
+
+    atualizarBolhaEstudio();
+    document.getElementById("modal-estudio-copy").classList.add("open");
+  }
+
+  function fecharEstudioCopy() {
+    document.getElementById("modal-estudio-copy").classList.remove("open");
+  }
+
+  function atualizarBolhaEstudio() {
+    const raw = document.getElementById("est-textarea").value;
+    document.getElementById("est-wa-texto").innerHTML = HubUI.formatarMarkdownWhatsApp(raw);
+  }
+
+  async function regerarComGemini() {
+    if (!pubEstudioId) return;
+    const btn = document.getElementById("btn-regerar-gemini");
+    btn.disabled = true;
+    btn.textContent = "⏳ Criando copy com Gemini...";
+    try {
+      const url = "{% url 'hub_api_regerar_copy_ia' 999999 %}".replace("999999", pubEstudioId);
+      const res = await HubUI.postJson(url, {
+        estilo: document.getElementById("est-estilo").value,
+        preco_original: document.getElementById("est-preco-original").value.trim(),
+        cupom_id: document.getElementById("est-cupom").value,
+        salvar_estilo_canal: document.getElementById("est-salvar-estilo").checked,
+      });
+      document.getElementById("est-textarea").value = res.texto_mensagem;
+      if (res.preco_original) {
+        document.getElementById("est-preco-original").value = String(res.preco_original).replace(".", ",");
+      }
+      atualizarBolhaEstudio();
+      HubUI.toast(res.gemini_ativo ? "✨ Nova copy gerada com Gemini IA!" : "Copy atualizada com template selecionado.");
+    } catch (err) {
+      HubUI.toast(err.message, "erro");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "✨ Gerar Nova Copy com Gemini IA";
+    }
+  }
+
+  async function salvarTextoEstudio(acao) {
+    if (!pubEstudioId) return;
+    try {
+      const url = "{% url 'hub_api_salvar_texto_pub' 999999 %}".replace("999999", pubEstudioId);
+      const res = await HubUI.postJson(url, {
+        texto_mensagem: document.getElementById("est-textarea").value,
+        acao: acao,
+      });
+      HubUI.toast(res.mensagem);
+      setTimeout(() => window.location.reload(), 650);
+    } catch (err) {
+      HubUI.toast(err.message, "erro");
+    }
+  }
+</script>
+{% endblock %}

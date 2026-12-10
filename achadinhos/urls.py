@@ -2,7 +2,7 @@ from django.contrib import admin
 from django.urls import path
 from django.views.generic import RedirectView
 
-from catalogo import views_operacao
+from catalogo import views_hub, views_operacao
 
 
 admin.site.site_header = "Achadinhos · Curadoria"
@@ -10,7 +10,24 @@ admin.site.site_title = "Achadinhos"
 admin.site.index_title = "Painel de curadoria"
 
 urlpatterns = [
-    path("", RedirectView.as_view(pattern_name="admin:index", permanent=False)),
+    path("", RedirectView.as_view(pattern_name="hub_dashboard", permanent=False)),
+    # Achadinhos Hub — Central Principal do Afiliado
+    path("hub/", views_hub.hub_dashboard, name="hub_dashboard"),
+    path("hub/garimpo/", views_hub.hub_garimpo, name="hub_garimpo"),
+    path("hub/fila/", views_hub.hub_fila, name="hub_fila"),
+    path("hub/canais/", views_hub.hub_canais, name="hub_canais"),
+    path("hub/automacao/", views_hub.hub_automacao, name="hub_automacao"),
+    path("hub/metricas/", views_hub.hub_metricas, name="hub_metricas"),
+    path("hub/acao/", views_hub.hub_acao_post, name="hub_acao_post"),
+    # Endpoints AJAX do Hub
+    path("hub/api/garimpar-shopee/", views_hub.hub_api_garimpar_shopee, name="hub_api_garimpar_shopee"),
+    path("hub/api/enviar-card-fila/", views_hub.hub_api_enviar_card_fila, name="hub_api_enviar_card_fila"),
+    path("hub/api/salvar-regra-shopee/", views_hub.hub_api_salvar_regra_shopee, name="hub_api_salvar_regra_shopee"),
+    path("hub/api/publicacao/<int:pub_id>/regerar-ia/", views_hub.hub_api_regerar_copy_ia, name="hub_api_regerar_copy_ia"),
+    path("hub/api/publicacao/<int:pub_id>/salvar-texto/", views_hub.hub_api_salvar_texto_pub, name="hub_api_salvar_texto_pub"),
+    path("hub/api/whatsapp/status/", views_hub.hub_api_whatsapp_status, name="hub_api_whatsapp_status"),
+    path("hub/api/whatsapp/acao/", views_hub.hub_api_whatsapp_acao, name="hub_api_whatsapp_acao"),
+    # Painel Mobile Legado + Radar ML + API da Extensão Chrome
     path("controle/", views_operacao.painel_controle_mobile, name="painel_controle_mobile"),
     path("controle/acao/", views_operacao.acao_controle_mobile, name="acao_controle_mobile"),
     path("controle/capturar/", views_operacao.capturar_controle_mobile, name="capturar_controle_mobile"),

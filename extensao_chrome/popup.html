@@ -10,11 +10,14 @@
     <div class="hdr-brand">
       <img src="icons/icon48.png" alt="" class="hdr-logo">
       <div>
-        <div class="hdr-title">Achadinhos 24h</div>
+        <div class="hdr-title">Achadinhos Hub</div>
         <div id="status-conexao" class="status-pill status-warn">Conectando ao motor...</div>
       </div>
     </div>
-    <button type="button" id="btn-toggle-cfg" class="icon-btn" title="Configurar servidor e token">⚙️</button>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button type="button" id="btn-abrir-hub" class="btn-mini" title="Abrir Achadinhos Hub no navegador">🚀 Hub</button>
+      <button type="button" id="btn-toggle-cfg" class="icon-btn" title="Configurar servidor e token">⚙️</button>
+    </div>
   </header>
 
   <!-- Configuração local (URL + Token .env) -->
@@ -56,14 +59,18 @@
         <input type="text" id="of-titulo" required placeholder="Título do anúncio">
       </label>
 
-      <div class="grid-2">
+      <div class="grid-3">
         <label class="fld">
-          Preço Atual (R$) *
-          <input type="text" id="of-preco" required placeholder="28,99">
+          Preço Por (R$) *
+          <input type="text" id="of-preco" required placeholder="31,00">
+        </label>
+        <label class="fld">
+          De / Riscado
+          <input type="text" id="of-preco-original" placeholder="85,00">
         </label>
         <label class="fld">
           Categoria
-          <input type="text" id="of-categoria" placeholder="Casa e cozinha">
+          <input type="text" id="of-categoria" placeholder="Casa">
         </label>
       </div>
 

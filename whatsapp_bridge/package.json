@@ -1,0 +1,16 @@
+{
+  "name": "achadinhos-whatsapp-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Ponte HTTP local (127.0.0.1:3001) para disparo automático seguro no WhatsApp Multi-Device via Baileys",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4"
+  }
+}

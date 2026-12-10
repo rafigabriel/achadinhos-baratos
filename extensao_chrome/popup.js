@@ -22,6 +22,7 @@ function extrairDadosDaAbaNoDom() {
     plataforma: "",
     titulo: "",
     preco: "",
+    preco_original: "",
     categoria: "",
     imagem_url: "",
     anuncio_id: "",
@@ -99,6 +100,22 @@ function extrairDadosDaAbaNoDom() {
         const of = ld && ld.offers ? (Array.isArray(ld.offers) ? ld.offers[0] : ld.offers) : null;
         if (of && (of.price || of.lowPrice)) {
           dados.preco = String(of.price || of.lowPrice).replace(".", ",");
+        }
+      }
+    }
+
+    // Preço anterior riscado oficial do Mercado Livre (se houver desconto ativo)
+    const blocoAnterior =
+      document.querySelector("s.andes-money-amount--previous") ||
+      document.querySelector(".ui-pdp-price__original-value .andes-money-amount");
+    if (blocoAnterior) {
+      const fracAnt = blocoAnterior.querySelector(".andes-money-amount__fraction");
+      if (fracAnt && fracAnt.textContent.trim()) {
+        const centAnt = blocoAnterior.querySelector(".andes-money-amount__cents");
+        const fA = fracAnt.textContent.replace(/[^\d]/g, "");
+        const cA = centAnt ? centAnt.textContent.replace(/[^\d]/g, "") : "00";
+        if (fA) {
+          dados.preco_original = `${fA},${cA.padStart(2, "0")}`;
         }
       }
     }
@@ -181,6 +198,15 @@ function extrairDadosDaAbaNoDom() {
       if (pRaw) {
         dados.preco = String(pRaw).replace(".", ",");
       }
+    }
+
+    // Preço riscado original na Shopee (se exibido na vitrine)
+    const nodosRiscados = Array.from(document.querySelectorAll("del, s")).filter((el) => {
+      const t = (el.textContent || "").trim();
+      return /^R\$\s*\d{1,5}(?:\.\d{3})*,\d{2}$/.test(t);
+    });
+    if (nodosRiscados.length > 0) {
+      dados.preco_original = nodosRiscados[0].textContent.replace(/[^\d,]/g, "");
     }
 
     const imgLd = ld && ld.image ? (Array.isArray(ld.image) ? ld.image[0] : ld.image) : "";
@@ -375,6 +401,7 @@ async function lerAbaAtiva() {
     if (info.url) el("of-url").value = info.url;
     if (info.titulo) el("of-titulo").value = info.titulo;
     if (info.preco) el("of-preco").value = info.preco;
+    if (info.preco_original) el("of-preco-original").value = info.preco_original;
     if (info.categoria) el("of-categoria").value = info.categoria;
     if (info.url_afiliado) el("of-link-afiliado").value = info.url_afiliado;
 
@@ -415,6 +442,7 @@ async function enviarCaptura(aprovarDireto) {
     url: el("of-url").value.trim(),
     titulo: el("of-titulo").value.trim(),
     preco: el("of-preco").value.trim(),
+    preco_original: el("of-preco-original").value.trim(),
     categoria: el("of-categoria").value.trim(),
     imagem_url: el("of-imagem").value.trim(),
     url_afiliado: el("of-link-afiliado").value.trim(),
@@ -512,6 +540,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   el("btn-toggle-cfg").addEventListener("click", () => {
     el("painel-cfg").classList.toggle("hidden");
+  });
+
+  el("btn-abrir-hub").addEventListener("click", () => {
+    chrome.tabs.create({ url: `${ESTADO.baseUrl}/hub/` });
   });
 
   el("btn-salvar-cfg").addEventListener("click", async () => {

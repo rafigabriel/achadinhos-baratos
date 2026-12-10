@@ -196,19 +196,32 @@ def buscar_ofertas_shopee(
         args_gql.insert(0, f"keyword: {json.dumps(kw_limpo, ensure_ascii=False)}")
     assinatura_args = ", ".join(args_gql)
 
-    query = (
+    query_com_desconto = (
+        "{ productOfferV2("
+        + assinatura_args
+        + ") { nodes { itemId shopId productName priceMin priceDiscountRate commissionRate sales imageUrl productLink offerLink } } }"
+    )
+    query_basica = (
         "{ productOfferV2("
         + assinatura_args
         + ") { nodes { itemId shopId productName priceMin commissionRate sales imageUrl productLink offerLink } } }"
     )
 
+    def _executar_com_retry(q: str) -> dict:
+        try:
+            return consultar(q)
+        except ErroShopee as erro:
+            if erro.codigo != "10000":
+                raise
+            time.sleep(2)
+            return consultar(q)
+
     try:
-        resposta = consultar(query)
+        resposta = _executar_com_retry(query_com_desconto)
     except ErroShopee as erro:
-        if erro.codigo != "10000":
+        if "priceDiscountRate" not in str(erro):
             raise
-        time.sleep(2)
-        resposta = consultar(query)
+        resposta = _executar_com_retry(query_basica)
     bloco = ((resposta.get("data") or {}).get("productOfferV2")) or {}
     nodos = bloco.get("nodes")
     if not isinstance(nodos, list):
@@ -282,6 +295,19 @@ def buscar_ofertas_shopee(
         vendas_raw = nodo.get("sales")
         vendas = int(vendas_raw) if isinstance(vendas_raw, int) and vendas_raw >= 0 else None
 
+        desconto_pct: int | None = None
+        preco_original: Decimal | None = None
+        bruto_desc = nodo.get("priceDiscountRate")
+        if bruto_desc is not None and str(bruto_desc).strip().isdigit():
+            val_desc = int(str(bruto_desc).strip())
+            if 1 <= val_desc <= 90:
+                desconto_pct = val_desc
+                candidato_orig = (
+                    (preco_min * Decimal("100")) / Decimal(100 - val_desc)
+                ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if candidato_orig > preco_min:
+                    preco_original = candidato_orig
+
         img_url = _validar_https_dominio(
             str(nodo.get("imageUrl") or ""),
             ("shopee.com.br", "shopeemobile.com", "susercontent.com"),
@@ -300,6 +326,8 @@ def buscar_ofertas_shopee(
                 "imagem_url": img_url,
                 "observado_em": observado_em,
                 "preco": preco_min,
+                "preco_original": preco_original,
+                "desconto_loja_percentual": desconto_pct,
                 "disponivel": True,
                 "posicao": pos if sort_type == 2 else None,
                 "elegivel": True,

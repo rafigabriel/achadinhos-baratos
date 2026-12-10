@@ -7,7 +7,11 @@ from django.conf import settings
 from django.utils import timezone
 from django.utils.formats import number_format
 
-from .apresentacao import gerar_gancho_oferta
+from .apresentacao import (
+    gerar_copy_conversao_oferta,
+    gerar_gancho_oferta,
+    limpar_titulo_seo_deterministico,
+)
 from .cupons import CalculoCupom, avaliar_cupom_em_oferta, selecionar_melhor_cupom
 from .models import (
     CanalDestino,
@@ -18,6 +22,7 @@ from .models import (
     Oferta,
     Plataforma,
     Publicacao,
+    TipoCanal,
 )
 
 
@@ -171,6 +176,50 @@ def resolver_cupom_oferta(
     )
 
 
+def _resolver_preco_cortado_e_pct(
+    *,
+    atual,
+    sinais: AnaliseOferta,
+    preco_final: Decimal,
+    tem_cupom: bool,
+) -> tuple[Decimal | None, int | None]:
+    preco_cortado: Decimal | None = None
+    preco_orig_obs = getattr(atual, "preco_original", None)
+    if (
+        sinais.historico.queda_comprovada
+        and sinais.historico.mediana_30d is not None
+        and sinais.historico.mediana_30d > preco_final
+    ):
+        preco_cortado = sinais.historico.mediana_30d
+    if preco_orig_obs is not None and preco_orig_obs > preco_final:
+        if preco_cortado is None or preco_orig_obs > preco_cortado:
+            preco_cortado = preco_orig_obs
+    if preco_cortado is None and tem_cupom and atual.preco > preco_final:
+        preco_cortado = atual.preco
+
+    if preco_cortado is None or preco_cortado <= preco_final:
+        return None, None
+
+    pct = int(
+        (((preco_cortado - preco_final) / preco_cortado) * Decimal("100")).quantize(
+            Decimal("1"), rounding=ROUND_HALF_UP
+        )
+    )
+    return preco_cortado, (pct if pct >= 3 else None)
+
+
+def _linha_cupom_conversao(cupom_calc: CalculoCupom | None, *, eh_whatsapp: bool) -> str:
+    if cupom_calc is None or not cupom_calc.aplicavel or cupom_calc.cupom is None:
+        return ""
+    sufixo = f" ({cupom_calc.aviso_condicao})" if cupom_calc.aviso_condicao else ""
+    codigo = cupom_calc.codigo_efetivo
+    if codigo:
+        destaque_cod = f"*{codigo}*" if eh_whatsapp else codigo
+        return f"🎟️ Cupom: {destaque_cod}{sufixo}"
+    texto_resgate = "_resgate no anúncio_" if eh_whatsapp else "resgate no anúncio"
+    return f"🎟️ Cupom: {texto_resgate}{sufixo}"
+
+
 def montar_mensagem_oferta(
     oferta: Oferta,
     link_afiliado: LinkAfiliado | None = None,
@@ -179,6 +228,7 @@ def montar_mensagem_oferta(
     analise: AnaliseOferta | None = None,
     calculo_cupom: CalculoCupom | None = None,
     gancho_criativo: str | None = None,
+    titulo_exibicao: str | None = None,
     agora=None,
     placeholder_link: str = "[vincule o link oficial de afiliado]",
 ) -> str:
@@ -200,6 +250,119 @@ def montar_mensagem_oferta(
     url_saida = link_afiliado.url_afiliado if link_afiliado is not None else placeholder_link
 
     estilo = getattr(canal, "estilo_mensagem", EstiloMensagemCanal.CLASSICO)
+    if (
+        estilo in {EstiloMensagemCanal.DIRETO_RAPIDO, EstiloMensagemCanal.VITRINE_DESCONTO}
+        and canal is not None
+    ):
+        eh_whatsapp = getattr(canal, "tipo", "") == TipoCanal.WHATSAPP
+        usar_ia = bool(getattr(canal, "usar_gancho_ia", False))
+        limpar_tit = bool(getattr(canal, "limpar_titulo_ia", True))
+
+        gancho = (gancho_criativo or "").strip()
+        tit_base = (titulo_exibicao or "").strip()
+        if not gancho or not tit_base:
+            copy_conv = gerar_copy_conversao_oferta(
+                titulo=atual.titulo,
+                categoria=atual.categoria,
+                anuncio_id=oferta.anuncio_id,
+                usar_ia=usar_ia,
+                limpar_titulo=limpar_tit,
+            )
+            if not gancho:
+                gancho = copy_conv.gancho
+            if not tit_base:
+                tit_base = copy_conv.titulo_limpo
+        if not tit_base:
+            tit_base = limpar_titulo_seo_deterministico(atual.titulo) if limpar_tit else atual.titulo
+
+        titulo_final = f"{tit_base}{sufixo_variante}"
+        tem_cupom = bool(cupom_calc is not None and cupom_calc.aplicavel)
+        preco_final = cupom_calc.preco_final if tem_cupom else atual.preco
+        preco_cortado, pct_off = _resolver_preco_cortado_e_pct(
+            atual=atual,
+            sinais=sinais,
+            preco_final=preco_final,
+            tem_cupom=tem_cupom,
+        )
+        linha_cupom = _linha_cupom_conversao(cupom_calc, eh_whatsapp=eh_whatsapp)
+
+        if estilo == EstiloMensagemCanal.DIRETO_RAPIDO:
+            sufixo_pct = f" (-{pct_off}%)" if pct_off else ""
+            if preco_cortado is not None:
+                if eh_whatsapp:
+                    linha_preco = (
+                        f"💵 De ~R$ {formatar_reais(preco_cortado)}~ por "
+                        f"*R$ {formatar_reais(preco_final)}*{sufixo_pct}"
+                    )
+                else:
+                    linha_preco = (
+                        f"💵 De R$ {formatar_reais(preco_cortado)} por "
+                        f"R$ {formatar_reais(preco_final)}{sufixo_pct}"
+                    )
+            else:
+                linha_preco = (
+                    f"💵 *Por R$ {formatar_reais(preco_final)}*"
+                    if eh_whatsapp
+                    else f"💵 Por R$ {formatar_reais(preco_final)}"
+                )
+
+            bloco_preco = f"{linha_preco}\n{linha_cupom}" if linha_cupom else linha_preco
+            rodape = (
+                "⚠️ _Sujeito a alteração de preço e estoque · Publicidade_"
+                if eh_whatsapp
+                else "⚠️ Sujeito a alteração de preço e estoque · Publicidade"
+            )
+            return "\n\n".join(
+                [
+                    gancho,
+                    titulo_final,
+                    bloco_preco,
+                    f"👉 {url_saida}",
+                    rodape,
+                ]
+            )
+
+        # Estilo VITRINE_DESCONTO (Referência 2)
+        linhas_preco_vitrine: list[str] = []
+        if preco_cortado is not None:
+            if pct_off:
+                linhas_preco_vitrine.append(
+                    f"😱🔻 *{pct_off}% DE DESCONTO*"
+                    if eh_whatsapp
+                    else f"😱🔻 {pct_off}% DE DESCONTO"
+                )
+            linhas_preco_vitrine.append(
+                f"De: ~R$ {formatar_reais(preco_cortado)}~"
+                if eh_whatsapp
+                else f"De: R$ {formatar_reais(preco_cortado)}"
+            )
+        linhas_preco_vitrine.append(
+            f"💥 *Por: R$ {formatar_reais(preco_final)}*"
+            if eh_whatsapp
+            else f"💥 Por: R$ {formatar_reais(preco_final)}"
+        )
+        if linha_cupom:
+            linhas_preco_vitrine.append(linha_cupom)
+
+        cta_vitrine = (
+            f"🛒 *Compre aqui:*\n{url_saida}"
+            if eh_whatsapp
+            else f"🛒 Compre aqui:\n{url_saida}"
+        )
+        rodape_vitrine = (
+            "⚠️ *Promoção sujeita à alteração de preço e estoque do site* _(Publicidade)_"
+            if eh_whatsapp
+            else "⚠️ Promoção sujeita à alteração de preço e estoque do site (Publicidade)"
+        )
+        return "\n\n".join(
+            [
+                gancho,
+                f"🛍️ {titulo_final}",
+                "\n".join(linhas_preco_vitrine),
+                cta_vitrine,
+                rodape_vitrine,
+            ]
+        )
     if estilo == EstiloMensagemCanal.DESTAQUE and canal is not None:
         blocos = canal.blocos_layout_efetivos()
         gancho = (gancho_criativo or "").strip()

@@ -1,5 +1,6 @@
-"""Layout configurável por canal, gancho criativo via IA (com fallback) e carimbo @canal na foto (Etapa 6)."""
+"""Layout configurável por canal, copy de conversão via Gemini IA (com fallback) e carimbo @canal na foto."""
 
+from dataclasses import dataclass
 import hashlib
 from http.client import HTTPException
 import io
@@ -16,6 +17,105 @@ from PIL import Image, ImageDraw, ImageFont
 VARIAVEL_GEMINI_API_KEY = "ACHADINHOS_GEMINI_API_KEY"
 VARIAVEL_GEMINI_MODEL = "ACHADINHOS_GEMINI_MODEL"
 MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
+
+
+@dataclass(frozen=True)
+class CopyConversao:
+    gancho: str
+    titulo_limpo: str
+    usou_ia: bool = False
+
+
+GANCHOS_CAIXA_ALTA_POR_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (
+        ("mala", "viagem", "vácuo", "vacuo", "saco organizador", "necessaire"),
+        (
+            "PRA ORGANIZAR A MALA É UMA BELEZA 🛍️",
+            "SÓ QUEM VIAJA SABE A FALTA QUE ISSO FAZ 🧳✨",
+            "CABE O DOBRO DE ROUPA SEM SOFRIMENTO 🎒✨",
+        ),
+    ),
+    (
+        ("vestido", "conjunto", "saia", "blusa", "colete", "plus size", "feminino", "elegância", "calça", "moda"),
+        (
+            "PURA ELEGÂNCIA E VESTE SUPER BEM 👗✨",
+            "LOOK LINDO PRA ARRASAR SEM GASTAR MUITO 👗💖",
+            "CAIMENTO IMPECÁVEL E CONFORTO O DIA TODO ✨🛍️",
+        ),
+    ),
+    (
+        ("tênis", "tenis", "corrida", "academia", "treino", "dry fit", "esporte", "camiseta"),
+        (
+            "CONFORTO TOTAL PRO TREINO E PRO DIA A DIA 👟🔥",
+            "LEVE, MACIO E COM PREÇO DE OPORTUNIDADE 🏃⚡",
+        ),
+    ),
+    (
+        ("cozinha", "pote", "panela", "air fryer", "fritadeira", "chaleira", "balança", "garrafa", "térmica", "copo"),
+        (
+            "PRATICIDADE TOTAL NA SUA COZINHA 🍳✨",
+            "QUEM TEM EM CASA NÃO FICA MAIS SEM 🏠🔥",
+            "FACILITA DEMAIS A ROTINA NA COZINHA 🍽️✨",
+        ),
+    ),
+    (
+        ("organizador", "prateleira", "armário", "banheiro", "cesto", "cabide", "casa", "limpeza", "aspirador", "mop"),
+        (
+            "CASA ORGANIZADA É OUTRA VIDA 🏠✨",
+            "ADEUS BAGUNÇA COM ESSE ACHADINHO CERTEIRO 🧺✨",
+            "PRATICIDADE QUE FAZ TODA A DIFERENÇA EM CASA 🏡🛍️",
+        ),
+    ),
+    (
+        ("fone", "bluetooth", "carregador", "cabo", "caixa de som", "gamer", "mouse", "teclado", "smartwatch", "relógio"),
+        (
+            "QUALIDADE SURPREENDENTE PELO PREÇO 🎧⚡",
+            "UPGRADE CERTEIRO PRO SEU DIA A DIA 📱🔥",
+            "TECNOLOGIA BOA E BARATA DE VERDADE ⚡🛍️",
+        ),
+    ),
+    (
+        ("perfume", "hidratante", "skincare", "maquiagem", "cabelo", "secador", "escova", "beleza", "creme"),
+        (
+            "AUTOCUIDADO MARAVILHOSO CABENDO NO BOLSO ✨💖",
+            "QUERIDINHO DE BELEZA COM PREÇO ESPECIAL 💄✨",
+        ),
+    ),
+    (
+        ("segurança", "camera", "câmera", "fechadura", "alarme", "cadeado", "sensor"),
+        (
+            "SEGURANÇA REFORÇADA PRA SUA CASA 🔒🏠",
+            "TRANQUILIDADE O DIA INTEIRO GASTANDO POUCO 🛡️✨",
+        ),
+    ),
+)
+
+GANCHOS_CAIXA_ALTA_GERAIS: tuple[str, ...] = (
+    "ACHADINHO CERTEIRO PRA APROVEITAR HOJE 🛍️✨",
+    "OLHA ESSE PREÇO QUE ACABOU DE APARECER 🔥🛍️",
+    "CUSTO-BENEFÍCIO DIFÍCIL DE BATER 💥✨",
+)
+
+TERMOS_RUIDO_SEO_TITULO: tuple[str, ...] = (
+    "envio imediato",
+    "pronta entrega",
+    "nota fiscal",
+    "com nf",
+    "promoção relâmpago",
+    "promocao relampago",
+    "super oferta",
+    "oferta relâmpago",
+    "oferta especial",
+    "preço baixo",
+    "preco baixo",
+    "queima de estoque",
+    "frete rápido",
+    "frete rapido",
+    "lançamento",
+    "lancamento",
+    "100% original",
+    "alta qualidade",
+)
 
 GANCHOS_POR_PALAVRA_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (
@@ -208,6 +308,227 @@ def gerar_gancho_oferta(
         return limpo or fallback
     except Exception:
         return fallback
+
+
+def gemini_api_configurada() -> bool:
+    return bool(os.environ.get(VARIAVEL_GEMINI_API_KEY, "").strip())
+
+
+def limpar_titulo_seo_deterministico(titulo: str, *, limite_chars: int = 92) -> str:
+    """Remove spam de SEO comum em marketplaces preservando medidas, kit, voltagem e modelo."""
+    texto = re.sub(r"\s+", " ", (titulo or "").strip())
+    if not texto:
+        return ""
+    for termo in TERMOS_RUIDO_SEO_TITULO:
+        texto = re.sub(rf"(?i)\b{re.escape(termo)}\b", " ", texto)
+    texto = re.sub(r"\s*[|•/\\-]{2,}\s*", " ", texto)
+    texto = re.sub(r"\s+", " ", texto).strip(" -|•/,.")
+
+    # Remove palavras repetidas consecutivas ou duplicadas de cauda de SEO sem apagar números/unidades.
+    palavras = texto.split(" ")
+    vistas_longas: set[str] = set()
+    filtradas: list[str] = []
+    for p in palavras:
+        chave = re.sub(r"[^\w]", "", p.lower())
+        tem_digito = any(ch.isdigit() for ch in chave)
+        if not tem_digito and len(chave) >= 5 and chave in vistas_longas:
+            continue
+        if len(chave) >= 5 and not tem_digito:
+            vistas_longas.add(chave)
+        filtradas.append(p)
+    resultado = " ".join(filtradas).strip(" -|•/,.")
+    if not resultado:
+        resultado = re.sub(r"\s+", " ", (titulo or "").strip())
+
+    # Se vier GRITANDO INTEIRO EM CAIXA ALTA, converte para Title Case preservando siglas curtas/unidades.
+    letras = [c for c in resultado if c.isalpha()]
+    if letras and sum(1 for c in letras if c.isupper()) / len(letras) > 0.85:
+        minusculas_ligacao = {"a", "o", "as", "os", "de", "da", "do", "das", "dos", "e", "em", "com", "para", "por"}
+        reconstruido: list[str] = []
+        for idx, tok in enumerate(resultado.split(" ")):
+            if re.fullmatch(r"(?i)(?:\d+[a-z]{1,4}|g[1-4]|xg|gg|pp|usb|led|rgb|hd|4k|tws|uv)", tok):
+                reconstruido.append(tok.upper())
+            elif idx > 0 and tok.lower() in minusculas_ligacao:
+                reconstruido.append(tok.lower())
+            else:
+                reconstruido.append(tok.capitalize())
+        resultado = " ".join(reconstruido)
+
+    if len(resultado) > limite_chars:
+        cortado = resultado[:limite_chars].rsplit(" ", 1)[0].strip(" -|•/,.")
+        resultado = cortado if len(cortado) >= 18 else resultado[:limite_chars].strip()
+    return resultado
+
+
+def gerar_gancho_caixa_alta_deterministico(titulo: str, categoria: str, anuncio_id: str = "") -> str:
+    """Seleciona gancho magnético em CAIXA ALTA + emojis no estilo de grupos de WhatsApp."""
+    contexto = f"{categoria} {titulo}".lower()
+    semente = f"caps:{anuncio_id}:{titulo}:{categoria}".encode("utf-8")
+    indice_hash = int.from_bytes(hashlib.sha256(semente).digest()[:4], "big")
+
+    for chaves, opcoes in GANCHOS_CAIXA_ALTA_POR_CHAVE:
+        if any(chave in contexto for chave in chaves):
+            return opcoes[indice_hash % len(opcoes)]
+    return GANCHOS_CAIXA_ALTA_GERAIS[indice_hash % len(GANCHOS_CAIXA_ALTA_GERAIS)]
+
+
+def _sanitizar_gancho_caixa_alta_ia(texto_bruto: str) -> str:
+    if not isinstance(texto_bruto, str):
+        return ""
+    linha = texto_bruto.strip().splitlines()[0].strip().strip("\"'“”‘’")
+    linha = re.sub(r"\s+", " ", linha)
+    baixo = linha.lower()
+    if (
+        not linha
+        or len(linha) > 105
+        or len(linha) < 8
+        or "http://" in baixo
+        or "https://" in baixo
+        or "r$" in baixo
+        or "%" in linha
+        or "cupom" in baixo
+        or re.search(r"\d{2,}", linha)
+    ):
+        return ""
+    return linha.upper()
+
+
+def _sanitizar_titulo_limpo_ia(titulo_ia: str, titulo_original: str) -> str:
+    if not isinstance(titulo_ia, str):
+        return ""
+    linha = titulo_ia.strip().splitlines()[0].strip().strip("\"'“”‘’")
+    linha = re.sub(r"\s+", " ", linha)
+    baixo = linha.lower()
+    if (
+        not linha
+        or len(linha) < 5
+        or len(linha) > 130
+        or "http://" in baixo
+        or "https://" in baixo
+        or "r$" in baixo
+        or "%" in linha
+        or "cupom" in baixo
+    ):
+        return ""
+    # Impede a IA de inventar qualquer número (unidades, ml, voltagem, tamanho) ausente do anúncio real.
+    numeros_orig = set(re.findall(r"\d+", titulo_original or ""))
+    numeros_ia = set(re.findall(r"\d+", linha))
+    if not numeros_ia.issubset(numeros_orig):
+        return ""
+    return linha
+
+
+def _extrair_json_ia(texto: str) -> dict | None:
+    if not isinstance(texto, str) or not texto.strip():
+        return None
+    limpo = texto.strip()
+    limpo = re.sub(r"^```(?:json)?\s*", "", limpo, flags=re.IGNORECASE)
+    limpo = re.sub(r"\s*```$", "", limpo)
+    inicio = limpo.find("{")
+    fim = limpo.rfind("}")
+    if inicio < 0 or fim <= inicio:
+        return None
+    try:
+        obj = json.loads(limpo[inicio : fim + 1])
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def gerar_copy_conversao_oferta(
+    *,
+    titulo: str,
+    categoria: str,
+    anuncio_id: str = "",
+    usar_ia: bool = False,
+    limpar_titulo: bool = True,
+    api_key: str | None = None,
+    modelo: str | None = None,
+    cliente_http=None,
+) -> CopyConversao:
+    """Gera gancho em CAIXA ALTA + título enxuto via Gemini 2.5 Flash (com fallback determinístico seguro)."""
+    gancho_fb = gerar_gancho_caixa_alta_deterministico(titulo, categoria, anuncio_id)
+    titulo_fb = limpar_titulo_seo_deterministico(titulo) if limpar_titulo else (titulo or "").strip()
+
+    if not usar_ia:
+        return CopyConversao(gancho=gancho_fb, titulo_limpo=titulo_fb, usou_ia=False)
+
+    chave = (os.environ.get(VARIAVEL_GEMINI_API_KEY, "") if api_key is None else api_key).strip()
+    if not chave:
+        return CopyConversao(gancho=gancho_fb, titulo_limpo=titulo_fb, usou_ia=False)
+
+    modelo_efetivo = (
+        os.environ.get(VARIAVEL_GEMINI_MODEL, MODELO_GEMINI_PADRAO) if modelo is None else modelo
+    ).strip() or MODELO_GEMINI_PADRAO
+
+    prompt = (
+        "Você é redator especialista em grupos brasileiros de achadinhos e promoções no WhatsApp.\n"
+        "Retorne APENAS um objeto JSON válido com as chaves \"gancho\" e \"titulo_limpo\".\n"
+        "Regras para \"gancho\":\n"
+        "- Uma frase curta e magnética (22 a 65 caracteres) TODA EM MAIÚSCULAS com 1 ou 2 emojis que combinem com o produto.\n"
+        "- Tom brasileiro conversacional de grupo de ofertas destacando utilidade, desejo ou benefício prático.\n"
+        "- Exemplos do estilo desejado: \"PRA ORGANIZAR A MALA É UMA BELEZA 🛍️\", \"CONJUNTO PLUS COLETE E SHORT 👗✨ PURA ELEGÂNCIA\".\n"
+        "- PROIBIDO citar preços, R$, descontos, porcentagens (%), cupons, lojas ou links.\n"
+        "Regras para \"titulo_limpo\":\n"
+        "- Nome enxuto e legível do produto (máximo 82 caracteres), removendo spam de palavras repetidas de SEO.\n"
+        "- PRESERVE fielmente kit/quantidade, modelo, tamanho, capacidade e voltagem presentes no título original. NUNCA invente números.\n\n"
+        f"Categoria: {categoria}\n"
+        f"Título original: {titulo}"
+    )
+
+    gen_cfg: dict = {
+        "temperature": 0.7,
+        "maxOutputTokens": 280,
+        "responseMimeType": "application/json",
+    }
+    if "2.5" in modelo_efetivo:
+        gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{modelo_efetivo}:generateContent"
+    corpo = json.dumps(
+        {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": gen_cfg,
+        }
+    ).encode("utf-8")
+    req = Request(
+        url,
+        data=corpo,
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "x-goog-api-key": chave,
+        },
+        method="POST",
+    )
+    executor = cliente_http or build_opener().open
+    try:
+        with executor(req, timeout=8) as resp:
+            dados = json.loads(resp.read(250_000).decode("utf-8"))
+        candidatos = dados.get("candidates") or []
+        partes = (((candidatos[0] or {}).get("content") or {}).get("parts")) or []
+        texto_ia = "".join(str((p or {}).get("text") or "") for p in partes if isinstance(p, dict))
+        parsed = _extrair_json_ia(texto_ia)
+        if not parsed:
+            gancho_avulso = _sanitizar_gancho_caixa_alta_ia(texto_ia)
+            return CopyConversao(
+                gancho=gancho_avulso or gancho_fb,
+                titulo_limpo=titulo_fb,
+                usou_ia=bool(gancho_avulso),
+            )
+
+        gancho_ok = _sanitizar_gancho_caixa_alta_ia(str(parsed.get("gancho") or ""))
+        titulo_ok = (
+            _sanitizar_titulo_limpo_ia(str(parsed.get("titulo_limpo") or ""), titulo)
+            if limpar_titulo
+            else (titulo or "").strip()
+        )
+        return CopyConversao(
+            gancho=gancho_ok or gancho_fb,
+            titulo_limpo=titulo_ok or titulo_fb,
+            usou_ia=bool(gancho_ok or (limpar_titulo and titulo_ok)),
+        )
+    except Exception:
+        return CopyConversao(gancho=gancho_fb, titulo_limpo=titulo_fb, usou_ia=False)
 
 
 def _carregar_fonte_selo(tamanho: int):

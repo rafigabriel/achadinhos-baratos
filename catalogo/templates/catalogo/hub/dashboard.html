@@ -1,0 +1,170 @@
+{% extends "catalogo/hub/base_hub.html" %}
+{% block title %}Visão Geral{% endblock %}
+{% block page_title %}Visão Geral · Central do Afiliado{% endblock %}
+{% block page_subtitle %}Acompanhe seus disparos de hoje, próximos envios na fila e saúde dos canais de WhatsApp e Telegram.{% endblock %}
+
+{% block content %}
+<!-- KPIs Principais -->
+<section class="kpi-grid">
+  <div class="kpi-card">
+    <span class="kpi-label">Enviadas Hoje</span>
+    <span class="kpi-value" style="color:#34d399;">{{ kpis.enviadas_hoje }}</span>
+    <span class="kpi-foot">Posts entregues nos grupos</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Na Fila (Prontas)</span>
+    <span class="kpi-value" style="color:#818cf8;">{{ kpis.fila_pronta }}</span>
+    <span class="kpi-foot">Aguardando janela / cadência</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Em Revisão</span>
+    <span class="kpi-value" style="color:#fbbf24;">{{ kpis.em_revisao }}</span>
+    <span class="kpi-foot"><a href="{% url 'hub_fila' %}?aba=em_revisao" style="color:#93c5fd;text-decoration:none;">Revisar copy &rarr;</a></span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Cupons Vigentes</span>
+    <span class="kpi-value">{{ kpis.cupons_ativos }}</span>
+    <span class="kpi-foot">Abatimento automático em Decimal</span>
+  </div>
+  <div class="kpi-card">
+    <span class="kpi-label">Comissão Média Shopee</span>
+    <span class="kpi-value" style="color:#ff7a5c;">{{ kpis.comissao_media }}%</span>
+    <span class="kpi-foot">{{ kpis.total_ofertas }} ofertas catalogadas</span>
+  </div>
+</section>
+
+<!-- Atalhos de Ação Rápida -->
+<section class="hub-card" style="margin-bottom:22px;background:linear-gradient(135deg, rgba(99,102,241,0.16) 0%, rgba(236,72,153,0.1) 100%);border-color:rgba(99,102,241,0.35);">
+  <div class="hub-card-header" style="margin-bottom:0;">
+    <div>
+      <h2 class="hub-card-title">🚀 Ações Rápidas do Afiliado</h2>
+      <p style="margin:4px 0 0;font-size:0.84rem;color:var(--text-secondary);">Garimpe produtos com alta comissão, gere copy com Gemini IA ou conecte seus grupos de WhatsApp.</p>
+    </div>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;">
+      <a href="{% url 'hub_garimpo' %}?aba=shopee" class="btn btn-shopee">🔍 Garimpar Shopee</a>
+      <a href="{% url 'hub_garimpo' %}?aba=radar_ml" class="btn">📡 Radar Top 20 ML</a>
+      <a href="{% url 'hub_canais' %}" class="btn btn-wa">💬 Parear / Grupos WhatsApp</a>
+      <a href="{% url 'hub_fila' %}" class="btn btn-ia">✨ Estúdio de Copy IA</a>
+    </div>
+  </div>
+</section>
+
+<div class="grid-2">
+  <!-- Canais Ativos -->
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">💬 Canais &amp; Grupos Ativos</h2>
+      <a href="{% url 'hub_canais' %}" class="btn btn-sm">+ Configurar Canal</a>
+    </div>
+
+    {% for item in canais_resumo %}
+      <div style="padding:14px;border:1px solid var(--border);border-radius:12px;margin-bottom:12px;background:var(--bg-input);">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+          <div>
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
+              <strong>{{ item.obj.nome }}</strong>
+              {% if item.obj.tipo == 'whatsapp' %}
+                <span class="badge badge-wa">WhatsApp {% if item.obj.envio_automatico_whatsapp %}Auto{% else %}Manual{% endif %}</span>
+              {% else %}
+                <span class="badge badge-tg">Telegram Auto</span>
+              {% endif %}
+              {% if item.obj.usar_gancho_ia %}
+                <span class="badge badge-ia">✨ Gemini IA</span>
+              {% endif %}
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-muted);margin-top:3px;">
+              Layout: <strong>{{ item.obj.get_estilo_mensagem_display }}</strong> ·
+              Prontas: <strong>{{ item.prontas }}</strong> · Revisão: <strong>{{ item.revisao }}</strong>
+            </div>
+          </div>
+          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+            {% csrf_token %}
+            <input type="hidden" name="acao" value="alternar_pausa_canal">
+            <input type="hidden" name="canal_id" value="{{ item.obj.pk }}">
+            <input type="hidden" name="next" value="{% url 'hub_dashboard' %}">
+            {% if item.obj.pausado %}
+              <button type="submit" class="btn btn-sm btn-ok">▶ Retomar</button>
+            {% else %}
+              <button type="submit" class="btn btn-sm">⏸ Pausar</button>
+            {% endif %}
+          </form>
+        </div>
+        <div style="display:flex;justify-content:space-between;font-size:0.76rem;color:var(--text-muted);margin-bottom:5px;">
+          <span>Cota diária utilizada</span>
+          <strong>{{ item.enviadas_hoje }} / {{ item.obj.limite_diario }} posts hoje</strong>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width:{{ item.pct_cota }}%;"></div>
+        </div>
+      </div>
+    {% empty %}
+      <p style="color:var(--text-muted);font-size:0.88rem;">Nenhum canal ativo ainda. <a href="{% url 'hub_canais' %}" style="color:#818cf8;">Conecte seu primeiro grupo de WhatsApp ou Telegram</a>.</p>
+    {% endfor %}
+  </section>
+
+  <!-- Próximos Disparos Planejados pelo Motor -->
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">⏱️ Próximos Disparos na Fila</h2>
+      <a href="{% url 'hub_fila' %}?aba=aprovada" class="btn btn-sm">Ver Fila Completa</a>
+    </div>
+
+    {% for dec in proximos_disparos %}
+      <div style="padding:12px 14px;border:1px solid var(--border);border-radius:12px;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div style="min-width:0;">
+          <div style="font-weight:650;font-size:0.88rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">{{ dec.oferta_titulo }}</div>
+          <div style="font-size:0.78rem;color:var(--text-muted);margin-top:2px;">
+            {{ dec.canal_nome }} · {{ dec.detalhe }}
+          </div>
+        </div>
+        {% if dec.acao == 'pronta_agora' %}
+          <span class="badge badge-ok">Pronta Agora</span>
+        {% elif dec.acao == 'retida' %}
+          <span class="badge badge-warn">Agendada</span>
+        {% else %}
+          <span class="badge badge-danger">Revisar</span>
+        {% endif %}
+      </div>
+    {% empty %}
+      <div style="text-align:center;padding:28px 14px;color:var(--text-muted);font-size:0.88rem;">
+        Nenhuma oferta aguardando na fila aprovada.<br>
+        <a href="{% url 'hub_garimpo' %}" class="btn btn-sm btn-shopee" style="margin-top:12px;">🔍 Garimpar Ofertas na Shopee</a>
+      </div>
+    {% endfor %}
+  </section>
+</div>
+
+<!-- Últimas Ofertas Enviadas -->
+<section class="hub-card" style="margin-top:22px;">
+  <div class="hub-card-header">
+    <h2 class="hub-card-title">✅ Últimos Achadinhos Publicados</h2>
+    <a href="{% url 'hub_fila' %}?aba=publicada" class="btn btn-sm">Histórico Completo</a>
+  </div>
+
+  <div class="grid-3">
+    {% for pub in ultimas_publicadas %}
+      <div style="display:flex;gap:12px;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--bg-input);align-items:center;">
+        {% if pub.oferta.imagem_url %}
+          <img src="{{ pub.oferta.imagem_url }}" alt="" style="width:54px;height:54px;border-radius:10px;object-fit:cover;flex-shrink:0;">
+        {% endif %}
+        <div style="min-width:0;flex:1;">
+          <div style="display:flex;gap:6px;margin-bottom:3px;flex-wrap:wrap;">
+            <span class="badge {% if pub.oferta.plataforma == 'shopee' %}badge-shopee{% else %}badge-ml{% endif %}">{{ pub.oferta.get_plataforma_display }}</span>
+            <span class="badge {% if pub.canal.tipo == 'whatsapp' %}badge-wa{% else %}badge-tg{% endif %}">{{ pub.canal.nome }}</span>
+          </div>
+          <div style="font-size:0.85rem;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+            {{ pub.titulo_exibicao|default:pub.oferta.titulo }}
+          </div>
+          <div style="font-size:0.78rem;color:var(--text-muted);">
+            <strong style="color:#34d399;">R$ {{ pub.preco_efetivo }}</strong>
+            {% if pub.codigo_cupom_aplicado %}· 🎟️ {{ pub.codigo_cupom_aplicado }}{% endif %}
+            {% if pub.publicada_em %}· {{ pub.publicada_em|date:"d/m H:i" }}{% endif %}
+          </div>
+        </div>
+      </div>
+    {% empty %}
+      <div style="color:var(--text-muted);font-size:0.88rem;">Nenhum post enviado ainda.</div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}

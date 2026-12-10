@@ -1,0 +1,343 @@
+{% extends "catalogo/hub/base_hub.html" %}
+{% block title %}Canais &amp; Conexão WhatsApp{% endblock %}
+{% block page_title %}Canais &amp; Automação de WhatsApp{% endblock %}
+{% block page_subtitle %}Conecte seu chip dedicado via QR Code, selecione seus grupos e configure o template e ritmo seguro de postagem.{% endblock %}
+
+{% block content %}
+<div class="grid-2" style="margin-bottom:24px;">
+  <!-- Painel de Pareamento QR Code WhatsApp -->
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">💬 Conexão WhatsApp (Ponte Local)</h2>
+      <span id="wa-badge-topo" class="badge {% if status_wa.connected %}badge-wa{% elif status_wa.bridge_online %}badge-warn{% else %}badge-danger{% endif %}">
+        {% if status_wa.connected %}● Conectado{% elif status_wa.bridge_online %}● Aguardando QR Code{% else %}● Serviço Desligado{% endif %}
+      </span>
+    </div>
+
+    <div id="wa-box-conteudo">
+      {% if not status_wa.bridge_online %}
+        <div class="hub-alert warning">
+          <strong>Ponte WhatsApp local não detectada em <code>127.0.0.1:3001</code>.</strong><br>
+          Inicie com <code>node whatsapp_bridge/server.js</code> (ou pelo script unificado do Hub) para gerar o QR Code.
+        </div>
+      {% elif status_wa.connected %}
+        <div class="hub-alert success" style="margin-bottom:14px;">
+          ✅ <strong>Aparelho pareado e pronto para disparos automáticos!</strong><br>
+          Identificação: <strong>{{ status_wa.me.nome|default:"WhatsApp Conectado" }}</strong> ({{ status_wa.me.id }})
+        </div>
+      {% endif %}
+
+      <div id="wa-qr-container" style="text-align:center;margin:14px 0;{% if not status_wa.qr_data_url %}display:none;{% endif %}">
+        <div style="background:#fff;display:inline-block;padding:12px;border-radius:14px;">
+          <img id="wa-qr-img" src="{{ status_wa.qr_data_url }}" alt="QR Code WhatsApp" style="width:230px;height:230px;display:block;">
+        </div>
+        <p style="font-size:0.82rem;color:var(--text-muted);margin-top:8px;">
+          No WhatsApp do chip disparador: <strong>Aparelhos conectados &rarr; Conectar aparelho</strong>
+        </p>
+      </div>
+    </div>
+
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+      <button type="button" class="btn btn-sm btn-wa" onclick="acaoBridgeWhatsApp('conectar')">🔄 Gerar / Atualizar QR Code</button>
+      <button type="button" class="btn btn-sm" onclick="atualizarStatusWhatsApp(true)">📲 Carregar Grupos ({{ grupos_wa|length }})</button>
+      {% if status_wa.connected %}
+        <button type="button" class="btn btn-sm btn-danger-ghost" onclick="acaoBridgeWhatsApp('desconectar')">🔌 Desconectar Chip</button>
+      {% endif %}
+    </div>
+
+    <div style="margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--bg-input);border:1px solid var(--border);font-size:0.8rem;color:var(--text-muted);">
+      <strong style="color:var(--text-main);">🛡️ Checklist Anti-Ban Recomendado:</strong>
+      <div style="margin-top:4px;">1. Mantenha seu número pessoal como <em>Dono</em> do grupo e conecte aqui um <strong>chip secundário como Admin</strong>.</div>
+      <div>2. Use intervalo de <strong>3 a 5 minutos</strong> entre ofertas e janela diurna (ex.: 08h às 22h).</div>
+      <div>3. O motor aplica presença de digitação humana, foto carimbada e trava anti-duplicidade automaticamente.</div>
+    </div>
+  </section>
+
+  <!-- Formulário Simples para Adicionar / Editar Canal -->
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title" id="form-canal-titulo">➕ Novo Grupo / Canal de Divulgação</h2>
+      <button type="button" class="btn btn-sm" onclick="limparFormCanal()">Limpar</button>
+    </div>
+
+    <form method="post" action="{% url 'hub_acao_post' %}" id="form-canal" style="display:grid;gap:12px;">
+      {% csrf_token %}
+      <input type="hidden" name="acao" value="salvar_canal">
+      <input type="hidden" name="canal_id" id="fld-canal-id" value="">
+      <input type="hidden" name="next" value="{% url 'hub_canais' %}">
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Plataforma de Mensagens</label>
+          <select name="tipo" id="fld-tipo" onchange="alternarCamposTipoCanal()">
+            <option value="whatsapp">💬 Grupo / Canal de WhatsApp</option>
+            <option value="telegram">✈️ Grupo / Canal de Telegram</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Nome Interno do Canal *</label>
+          <input type="text" name="nome" id="fld-nome" required placeholder="Ex.: Achadinhos VIP WhatsApp #1">
+        </div>
+      </div>
+
+      <div class="field" id="wrap-select-grupos-wa">
+        <label>Escolher Grupo do WhatsApp Conectado</label>
+        <select name="grupo_whatsapp_jid" id="fld-grupo-wa" onchange="preencherJidGrupo(this)">
+          <option value="">-- Selecione um grupo carregado ou digite o ID abaixo --</option>
+          {% for g in grupos_wa %}
+            <option value="{{ g.jid }}">{{ g.nome }} ({{ g.participantes }} membros)</option>
+          {% endfor %}
+        </select>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label id="lbl-identificador">ID do Grupo WhatsApp (@g.us) ou @canal Telegram</label>
+          <input type="text" name="identificador_externo" id="fld-ident" placeholder="Ex.: 120363012345678@g.us ou @MeuCanal">
+        </div>
+        <div class="field">
+          <label>Sub_id / Etiqueta de Rastreio</label>
+          <input type="text" name="sub_id_padrao" id="fld-subid" placeholder="Ex.: wa_vip1">
+        </div>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Template Visual das Ofertas</label>
+          <select name="estilo_mensagem" id="fld-estilo">
+            <option value="vitrine_desconto" selected>Vitrine Desconto (% OFF + De/Por + CTA)</option>
+            <option value="direto_rapido">Direto / Flash (Estilo Lobão enxuto)</option>
+            <option value="destaque">Destaque por Blocos</option>
+            <option value="classico">Clássico Editorial</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Selo Marca d'Água na Foto</label>
+          <input type="text" name="texto_marca_foto" id="fld-marca" placeholder="Ex.: @AchadinhosVIP">
+        </div>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Intervalo Mínimo (minutos)</label>
+          <input type="number" name="intervalo_minutos" id="fld-intervalo" min="1" max="240" value="4">
+        </div>
+        <div class="field">
+          <label>Limite Diário de Posts</label>
+          <input type="number" name="limite_diario" id="fld-limite" min="1" max="500" value="35">
+        </div>
+        <div class="field">
+          <label>Início</label>
+          <input type="time" name="janela_inicio" id="fld-inicio" value="08:00">
+        </div>
+        <div class="field">
+          <label>Fim</label>
+          <input type="time" name="janela_fim" id="fld-fim" value="22:00">
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:8px;font-size:0.82rem;padding:10px;background:var(--bg-input);border-radius:10px;border:1px solid var(--border);">
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="envio_automatico_whatsapp" id="fld-wa-auto" value="1" checked> Disparo automático WhatsApp</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="usar_gancho_ia" id="fld-ia" value="1" checked> ✨ Usar Gemini IA nas frases</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="limpar_titulo_ia" id="fld-limpar-tit" value="1" checked> Enxugar títulos poluídos</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="enviar_foto" id="fld-foto" value="1" checked> Enviar foto do produto</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="carimbar_marca_foto" id="fld-carimbo" value="1" checked> Carimbar marca na foto</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="aceita_shopee" id="fld-sh" value="1" checked> Aceita Shopee</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="aceita_mercado_livre" id="fld-ml" value="1" checked> Aceita Mercado Livre</label>
+        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="operar_24h" id="fld-24h" value="1"> Operar 24 horas</label>
+      </div>
+
+      <button type="submit" class="btn btn-ok">💾 Salvar Configuração do Canal</button>
+    </form>
+  </section>
+</div>
+
+<!-- Lista de Canais Configurados -->
+<section class="hub-card">
+  <div class="hub-card-header">
+    <h2 class="hub-card-title">📋 Canais Cadastrados</h2>
+  </div>
+
+  <div class="grid-3">
+    {% for item in canais_detalhe %}
+      {% with c=item.obj %}
+      <div style="padding:16px;border:1px solid var(--border);border-radius:14px;background:var(--bg-input);display:flex;flex-direction:column;gap:10px;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+          <div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+              {% if c.tipo == 'whatsapp' %}
+                <span class="badge badge-wa">💬 WhatsApp {% if c.envio_automatico_whatsapp %}Automático{% else %}Manual{% endif %}</span>
+              {% else %}
+                <span class="badge badge-tg">✈️ Telegram Automático</span>
+              {% endif %}
+              {% if c.usar_gancho_ia %}<span class="badge badge-ia">✨ Gemini IA</span>{% endif %}
+            </div>
+            <strong style="font-size:0.98rem;">{{ c.nome }}</strong>
+            <div style="font-size:0.78rem;color:var(--text-muted);word-break:break-all;">{{ c.identificador_externo|default:"Sem ID externo definido" }}</div>
+          </div>
+        </div>
+
+        <div style="font-size:0.8rem;color:var(--text-secondary);display:grid;gap:3px;">
+          <div>Template: <strong>{{ c.get_estilo_mensagem_display }}</strong></div>
+          <div>Ritmo: a cada <strong>{{ item.intervalo_min }} min</strong> · Hoje: <strong>{{ item.enviadas_hoje }}/{{ c.limite_diario }}</strong></div>
+          <div>Sub_id: <code>{{ c.sub_id_shopee }}</code> · Selo: <code>{{ c.marca_efetiva_foto }}</code></div>
+        </div>
+
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:8px;border-top:1px solid var(--border);">
+          <button
+            type="button"
+            class="btn btn-sm"
+            onclick='carregarCanalNoForm({
+              id: "{{ c.pk }}",
+              tipo: "{{ c.tipo }}",
+              nome: "{{ c.nome|escapejs }}",
+              ident: "{{ c.identificador_externo|escapejs }}",
+              subid: "{{ c.sub_id_padrao|escapejs }}",
+              estilo: "{{ c.estilo_mensagem }}",
+              marca: "{{ c.texto_marca_foto|escapejs }}",
+              intervalo: {{ c.intervalo_minimo_segundos }} / 60,
+              limite: {{ c.limite_diario }},
+              inicio: "{{ c.janela_inicio|time:"H:i" }}",
+              fim: "{{ c.janela_fim|time:"H:i" }}",
+              wa_auto: {{ c.envio_automatico_whatsapp|yesno:"true,false" }},
+              ia: {{ c.usar_gancho_ia|yesno:"true,false" }},
+              limpar_tit: {{ c.limpar_titulo_ia|yesno:"true,false" }},
+              foto: {{ c.enviar_foto|yesno:"true,false" }},
+              carimbo: {{ c.carimbar_marca_foto|yesno:"true,false" }},
+              sh: {{ c.aceita_shopee|yesno:"true,false" }},
+              ml: {{ c.aceita_mercado_livre|yesno:"true,false" }},
+              op24: {{ c.operar_24h|yesno:"true,false" }}
+            })'
+          >✏️ Editar</button>
+
+          {% if c.tipo == 'whatsapp' and c.identificador_externo and status_wa.connected %}
+            <button type="button" class="btn btn-sm btn-wa" onclick="testarEnvioGrupo('{{ c.identificador_externo|escapejs }}')">🧪 Testar</button>
+          {% endif %}
+
+          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+            {% csrf_token %}
+            <input type="hidden" name="acao" value="alternar_pausa_canal">
+            <input type="hidden" name="canal_id" value="{{ c.pk }}">
+            <input type="hidden" name="next" value="{% url 'hub_canais' %}">
+            {% if c.pausado %}
+              <button type="submit" class="btn btn-sm btn-ok">▶ Retomar</button>
+            {% else %}
+              <button type="submit" class="btn btn-sm">⏸ Pausar</button>
+            {% endif %}
+          </form>
+        </div>
+      </div>
+      {% endwith %}
+    {% empty %}
+      <div style="color:var(--text-muted);">Nenhum canal cadastrado ainda.</div>
+    {% endfor %}
+  </div>
+</section>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+  function alternarCamposTipoCanal() {
+    const ehWa = document.getElementById("fld-tipo").value === "whatsapp";
+    document.getElementById("wrap-select-grupos-wa").style.display = ehWa ? "flex" : "none";
+    document.getElementById("fld-wa-auto").parentElement.style.display = ehWa ? "flex" : "none";
+  }
+
+  function preencherJidGrupo(sel) {
+    if (sel.value) {
+      document.getElementById("fld-ident").value = sel.value;
+      const nomeOpcao = sel.options[sel.selectedIndex].text.replace(/\s*\(\d+\s*membros\)$/, "");
+      const campoNome = document.getElementById("fld-nome");
+      if (!campoNome.value.trim()) {
+        campoNome.value = nomeOpcao;
+      }
+    }
+  }
+
+  function limparFormCanal() {
+    document.getElementById("form-canal-titulo").textContent = "➕ Novo Grupo / Canal de Divulgação";
+    document.getElementById("fld-canal-id").value = "";
+    document.getElementById("form-canal").reset();
+    alternarCamposTipoCanal();
+  }
+
+  function carregarCanalNoForm(d) {
+    document.getElementById("form-canal-titulo").textContent = `✏️ Editando: ${d.nome}`;
+    document.getElementById("fld-canal-id").value = d.id;
+    document.getElementById("fld-tipo").value = d.tipo;
+    document.getElementById("fld-nome").value = d.nome;
+    document.getElementById("fld-ident").value = d.ident;
+    document.getElementById("fld-subid").value = d.subid;
+    document.getElementById("fld-estilo").value = d.estilo;
+    document.getElementById("fld-marca").value = d.marca;
+    document.getElementById("fld-intervalo").value = Math.max(1, Math.round(d.intervalo));
+    document.getElementById("fld-limite").value = d.limite;
+    document.getElementById("fld-inicio").value = d.inicio;
+    document.getElementById("fld-fim").value = d.fim;
+    document.getElementById("fld-wa-auto").checked = d.wa_auto;
+    document.getElementById("fld-ia").checked = d.ia;
+    document.getElementById("fld-limpar-tit").checked = d.limpar_tit;
+    document.getElementById("fld-foto").checked = d.foto;
+    document.getElementById("fld-carimbo").checked = d.carimbo;
+    document.getElementById("fld-sh").checked = d.sh;
+    document.getElementById("fld-ml").checked = d.ml;
+    document.getElementById("fld-24h").checked = d.op24;
+    alternarCamposTipoCanal();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function atualizarStatusWhatsApp(carregarGrupos = false) {
+    try {
+      const url = "{% url 'hub_api_whatsapp_status' %}" + (carregarGrupos ? "?incluir_grupos=1" : "");
+      const resp = await fetch(url);
+      const data = await resp.json();
+      if (!data.ok) return;
+      const wa = data.whatsapp || {};
+      const qrBox = document.getElementById("wa-qr-container");
+      const qrImg = document.getElementById("wa-qr-img");
+      const badge = document.getElementById("wa-badge-topo");
+
+      if (wa.connected) {
+        badge.className = "badge badge-wa";
+        badge.textContent = "● Conectado";
+        qrBox.style.display = "none";
+      } else if (wa.qr_data_url) {
+        badge.className = "badge badge-warn";
+        badge.textContent = "● Escaneie o QR Code";
+        qrImg.src = wa.qr_data_url;
+        qrBox.style.display = "block";
+      }
+
+      if (carregarGrupos && Array.isArray(data.grupos)) {
+        const sel = document.getElementById("fld-grupo-wa");
+        sel.innerHTML = `<option value="">-- Selecione um grupo (${data.grupos.length} encontrados) --</option>` +
+          data.grupos.map((g) => `<option value="${HubUI.escapeHtml(g.jid)}">${HubUI.escapeHtml(g.nome)} (${g.participantes} membros)</option>`).join("");
+        HubUI.toast(`${data.grupos.length} grupos carregados do seu WhatsApp!`);
+      }
+    } catch {}
+  }
+
+  async function acaoBridgeWhatsApp(acao) {
+    try {
+      await HubUI.postJson("{% url 'hub_api_whatsapp_acao' %}", { acao });
+      HubUI.toast(acao === "conectar" ? "Solicitando QR Code da ponte WhatsApp..." : "Sessão desconectada.");
+      setTimeout(() => window.location.reload(), 1100);
+    } catch (err) {
+      HubUI.toast(err.message, "erro");
+    }
+  }
+
+  async function testarEnvioGrupo(jid) {
+    try {
+      const res = await HubUI.postJson("{% url 'hub_api_whatsapp_acao' %}", { acao: "testar_envio", jid });
+      HubUI.toast(res.mensagem);
+    } catch (err) {
+      HubUI.toast(err.message, "erro");
+    }
+  }
+
+  {% if status_wa.bridge_online and not status_wa.connected %}
+  setInterval(() => atualizarStatusWhatsApp(false), 3500);
+  {% endif %}
+</script>
+{% endblock %}

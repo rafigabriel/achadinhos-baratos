@@ -549,6 +549,28 @@ def capturar_oferta_1clique(
     etiqueta_manual = str(dados.get("etiqueta") or "").strip()[:120]
     aprovar_direto = bool(dados.get("aprovar_direto", True))
 
+    preco_original = None
+    if dados.get("preco_original") not in (None, ""):
+        try:
+            cand_orig = interpretar_decimal_br(dados["preco_original"], "preco_original")
+            if cand_orig > preco:
+                preco_original = cand_orig
+        except ValidationError:
+            preco_original = None
+
+    desconto_loja_pct = None
+    if dados.get("desconto_loja_percentual") not in (None, ""):
+        try:
+            d_int = int(dados["desconto_loja_percentual"])
+            if 1 <= d_int <= 95:
+                desconto_loja_pct = d_int
+                if preco_original is None and d_int <= 90:
+                    preco_original = (
+                        (preco * Decimal("100")) / Decimal(100 - d_int)
+                    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        except (TypeError, ValueError):
+            pass
+
     observacao, obs_nova = registrar_observacao(
         plataforma=plataforma,
         anuncio_id=ident["anuncio_id"],
@@ -560,6 +582,8 @@ def capturar_oferta_1clique(
         imagem_url=imagem_url,
         observado_em=instante,
         preco=preco,
+        preco_original=preco_original,
+        desconto_loja_percentual=desconto_loja_pct,
         disponivel=True,
         elegivel=True,
         taxa_comissao=taxa_comissao,

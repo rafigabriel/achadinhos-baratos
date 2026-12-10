@@ -1,126 +1,131 @@
-# Overview Geral, Histórico Completo e Próximos Passos · Achadinhos 24h
+# Checkpoint & Continuidade Completa · Achadinhos Hub 24h
 
-> **Objetivo deste documento:** servir como ponto único de contexto para iniciar uma nova conversa na pasta `c:\Users\rafi_\Projetos\achadinhos-baratos` com 100% do histórico técnico, regras de negócio, estado atual do código/banco e opções de próximos passos.
+> **Objetivo deste documento:** servir como ponto único de contexto para iniciar uma nova conversa na pasta `c:\Users\rafi_\Projetos\achadinhos-baratos` com 100% do histórico técnico, regras de negócio, estado atual do código/banco e próximos passos planejados.
 
 ---
 
 ## 1. Visão Geral do Projeto e Regras Inegociáveis
 
-- **Propósito:** motor pessoal de curadoria e disparo 24h de ofertas de afiliado (**100% para uso próprio**, sem multi-tenant, sem cobrança/planos e **sem escopo SaaS**) para monetizar grupos/canais de **Telegram** e **WhatsApp**.
-- **Stack tecnológica:** Python 3.12/3.13 (`.venv`), Django 5.2, SQLite local (`achadinhos.sqlite3` com `transaction_mode="IMMEDIATE"`), `Pillow` (marca d'água `@canal` nas fotos) e Extensão própria do Chrome em **Manifest V3** (`extensao_chrome/`, zero dependências externas).
-- **Honestidade editorial (`De/Por` real):** o motor **nunca inventa** preços riscados falsos. O preço *"De R$ ..."* só aparece quando comprovado por:
-  1. **Mediana diária real dos últimos 30 dias** (`calcular_historico_30_dias`, exigindo ao menos **7 dias distintos** observados e queda real); ou
-  2. **Cupom elegível e vigente** calculado com precisão exata em `Decimal`.
+- **Propósito:** HUB pessoal completo de curadoria, copywriting com IA e disparo automático 24h de ofertas de afiliado (**100% para uso próprio**, sem multi-tenant, sem planos/cobrança e **sem escopo SaaS**) com foco principal em **WhatsApp** (grupos e canais) e **Telegram**.
+- **Stack tecnológica:**
+  - **Backend & Web Hub:** Python 3.12 (`.venv`), Django 5.2, SQLite local (`achadinhos.sqlite3` com `transaction_mode="IMMEDIATE"`), `Pillow` (marca d'água `@canal` nas fotos) e Design System próprio responsivo (`/hub/`, Dark/Light theme, Fetch/AJAX sem build externo frágil).
+  - **IA de Copywriting:** Google Gemini API (`gemini-2.5-flash` via `ACHADINHOS_GEMINI_API_KEY`, com `thinkingBudget: 0` e saída JSON auditada).
+  - **Ponte Local de WhatsApp (Zero Docker):** Sidecar Node.js (`whatsapp_bridge/server.js`) com `@whiskeysockets/baileys` escutando em `127.0.0.1:3001`, pareamento via QR Code direto na interface web do Hub e sessão salva em `.whatsapp_session/` (ignorada no Git).
+  - **Captura no Navegador:** Extensão Chrome **Manifest V3** (`extensao_chrome/`, zero dependências externas) com extração de preço atual, preço riscado (`De`), foto, categoria, cupom e atalho para o Hub.
+- **Honestidade editorial (`De / Por` real):** o motor **nunca inventa** preços riscados falsos. O bloco *"De R$ ... Por R$ ... (-XX%)"* só aparece quando comprovado por pelo menos uma de 3 fontes reais:
+  1. **Mediana diária real dos últimos 30 dias** (`calcular_historico_30_dias`, mín. **7 dias distintos** observados);
+  2. **Desconto oficial informado pela própria plataforma** (`priceDiscountRate` da Shopee Open API convertido em `Observacao.preco_original`, ou preço riscado oficial extraído da vitrine do Mercado Livre/Shopee);
+  3. **Cupom elegível e vigente** calculado com precisão exata em `Decimal` e revalidado no segundo exato do disparo.
 - **Conformidade e Segurança:**
-  - Toda mensagem publicada contém identificação explícita de `Publicidade`, aviso de comissão e link oficial ativo da conta para aquele canal.
-  - Canais habilitados para o Mercado Livre exigem `publico=True`.
-  - Nenhum token ou segredo vai para o banco SQLite ou para o Git — tudo fica no arquivo local `.env` (ignorado no `.gitignore` e carregado automaticamente por `achadinhos/env.py`).
+  - Toda mensagem contém aviso de variação de preço/estoque e identificação de `Publicidade` (posicionada discretamente no rodapé nos templates de alta conversão para não poluir o gancho de abertura) + link oficial ativo para aquele canal.
+  - Canais habilitados para Mercado Livre exigem `publico=True`.
+  - Nenhum segredo ou sessão de WhatsApp vai para o banco ou Git (`.env` e `.whatsapp_session/` ficam fora do versionamento).
 
 ---
 
-## 2. Arquitetura Híbrida e Descobertas Técnicas Validadas ao Vivo
+## 2. Arquitetura Técnica Consolidada
 
-1. **Shopee (100% Autônoma 24h via Open API + 1-Clique opcional):**
-   - Usa `https://open-api.affiliate.shopee.com.br/graphql` assinada por requisição com `SHA256(AppId + Timestamp + Payload + Secret)` (credenciais `ACHADINHOS_SHOPEE_APP_ID` e `ACHADINHOS_SHOPEE_SECRET` não expiram).
-   - **Particularidade técnica resolvida:** o servidor GraphQL da Shopee Brasil retorna `error [10000]: System Error` se receber `$variables` externas; por isso `catalogo/conectores/shopee.py` envia argumentos inline escapados com `json.dumps` e JSON compacto `separators=(",", ":")`, com 1x retry automático.
-   - `commissionRate` vem como fração decimal (ex.: `"0.11"` = `11,00%`), já convertido para percentual em `Observacao.taxa_comissao`.
-   - Gera links curtos `s.shopee.com.br` automaticamente por canal com `Sub_id` (`canal.sub_id_shopee()`).
-2. **Mercado Livre (Radar Oficial c/ Auto-Token + Extensão Chrome 1-Clique):**
-   - **Particularidade técnica resolvida:** o `PolicyAgent` da API do Mercado Livre bloqueia (`HTTP 403`) `GET /items/MLB...` de vendedores terceiros e oculta `buy_box_winner` mesmo com token OAuth de usuário, além de não existir API pública para emitir `meli.la`. Em compensação, `/highlights/MLB/category/MLB...` (Top 20 Mais Vendidos) e `/products/MLB...` funcionam com `200 OK` usando apenas `client_credentials`.
-   - **Solução implementada (sem scraping de servidor arriscado):**
-     - `obter_token_ml_automatico()` em `catalogo/conectores/mercado_livre.py` gera e renova o `access_token` sozinho em memória usando `ACHADINHOS_ML_APP_ID` + `ACHADINHOS_ML_SECRET` (nunca precisa logar nem trocar token manual no `.env`).
-     - A tela **Radar Top 20 ML (`/controle/radar-ml/`)** lista os mais vendidos por categoria para abrir no navegador em 1 clique.
-     - A **Extensão Chrome (`extensao_chrome/`)** lê título, preço à vista, categoria e foto direto da aba aberta e envia junto com seu link `meli.la` (e cupom opcional) em 1 clique para a fila do motor.
-3. **Motor Anti-Ban, Reserva Durável e Mídia (`catalogo/motor.py`, `servicos.py`, `telegram.py`, `apresentacao.py`):**
-   - **Piso rígido de `60s` (`1 msg/min`)** + variação determinística (`SHA-256`) compartilhada por `identidade_remetente` (mesmo bot ou chip entre múltiplos grupos).
-   - **Bloqueio de repetição (`1h` a `168h` = 7 dias)** por `variante` ou por `anuncio` inteiro, com opção de bloquear inclusive novas quedas (`permitir_republicacao_queda=False`).
-   - **Reserva durável pré-envio:** grava `estado = envio_incerto` com `transaction.atomic(durable=True)` antes do HTTP ao Telegram, evitando post duplicado em queda de rede/energia.
-   - **Foto carimbada + IA segura:** baixa a imagem da oferta com validação anti-SSRF, aplica selo `@canal` via `Pillow`, envia por `sendPhoto` (com fallback transparente para `sendMessage` em texto se a mídia falhar) e edita legenda/texto com `[OFERTA ENCERRADA]` quando a oferta expira. O gancho opcional com Gemini (`ACHADINHOS_GEMINI_API_KEY`) trava preços/códigos no Python e cai para gancho determinístico se houver qualquer número alucinado.
+1. **Copywriting de Alta Conversão + Gemini IA (`catalogo/apresentacao.py` e `catalogo/curadoria.py`):**
+   - `gerar_copy_conversao_oferta()` consulta `gemini-2.5-flash` pedindo JSON estruturado `{"gancho": "...", "titulo_limpo": "..."}`:
+     - `gancho`: chamada curta em **CAIXA ALTA** em tom brasileiro conversacional de grupo de ofertas + 1 a 2 emojis do nicho (ex.: `ADEUS OVO QUEBRADO NA GELADEIRA 🥚✨`, `PRA ORGANIZAR A MALA É UMA BELEZA 🛍️`).
+     - `titulo_limpo`: remove spam de SEO repetitivo (`Envio Imediato`, `Promoção`, palavras duplicadas) preservando fielmente números, unidades, kits, tamanhos e voltagem.
+   - **Trava anti-alucinação em Python:** bloqueia qualquer preço, `%`, link ou cupom gerado pela IA e valida que todos os números presentes em `titulo_limpo` já existiam no título original do anúncio (caindo para fallback determinístico em CAIXA ALTA + limpador de SEO se houver divergência).
+   - **4 Estilos de Mensagem por Canal (`EstiloMensagemCanal`):**
+     - `vitrine_desconto` *(alta conversão completo)*: Gancho CAIXA ALTA + `🛍️ Título` + `😱🔻 *52% DE DESCONTO*` + `De: ~R$ 55,19~` + `💥 *Por: R$ 26,49*` + `🎟️ Cupom` (se houver) + `🛒 *Compre aqui:*` + rodapé discreto.
+     - `direto_rapido` *(estilo Lobão enxuto)*: Gancho CAIXA ALTA + Título limpo + `💵 De ~R$ 85,00~ por *R$ 31,00* (-64%)` + `🎟️ Cupom: *CODIGO*` + `👉 link` + rodapé discreto.
+     - `destaque` e `classico` (mantidos para total retrocompatibilidade).
+   - Formatação nativa automática: canais `whatsapp` recebem `*negrito*`, `~riscado~` e `_itálico_`; canais `telegram` recebem texto limpo; o simulador visual do Hub renderiza a bolha idêntica ao celular.
 
----
+2. **Shopee Open API + Auto-Enriquecimento `De/Por` (`catalogo/conectores/shopee.py`, `coleta.py`, `views_hub.py`):**
+   - Query GraphQL inline assinada com `SHA256` buscando `itemId`, `shopId`, `productName`, `priceMin`, `priceDiscountRate`, `commissionRate`, `sales`, `imageUrl`, `productLink`, `offerLink` (com fallback defensivo e retry em `error [10000]`).
+   - Converte `priceDiscountRate` (ex.: `52`) em `desconto_loja_percentual` e `preco_original` (`Decimal`), além de enriquecer automaticamente observações antigas ao regerar copy no Estúdio do Hub.
+   - Emite `s.shopee.com.br` por canal com `Sub_id` (`canal.sub_id_shopee()`).
 
-## 3. O que já foi feito (Etapas 0 a 7 Concluídas · 85 Testes `OK`)
+3. **Mercado Livre (`catalogo/conectores/mercado_livre.py` + `extensao_chrome/`):**
+   - Auto-token `client_credentials` em memória (`ACHADINHOS_ML_APP_ID` + `ACHADINHOS_ML_SECRET`) alimentando o **Radar Top 20 Mais Vendidos** por categoria.
+   - Extensão Chrome 1-Clique captura título, preço à vista, **preço anterior riscado (`s.andes-money-amount--previous`)**, categoria, foto e link `meli.la`.
 
-Todas as migrações `0001` a `0011` estão aplicadas e `.\.venv\Scripts\python.exe manage.py test catalogo --no-input` passa **85 testes em ~7s (`OK`)**.
+4. **Automação de WhatsApp & Telegram no Motor 24h (`whatsapp_bridge/`, `catalogo/whatsapp.py`, `telegram.py`, `motor.py`, `servicos.py`):**
+   - `whatsapp_bridge/server.js` (Node.js + Baileys em `127.0.0.1:3001`) expõe `/status`, `/connect`, `/logout`, `/chats` (lista grupos `@g.us`), `/send-media`, `/send-text` e `/edit-text`, simulando presença humana (`composing` + atraso `1.1s–2.4s`) antes de cada post.
+   - `catalogo/whatsapp.py` diferencia **falha definitiva** (ex.: ponte desligada `ConnectionRefusedError` `10061` antes de conectar → mantém publicação `APROVADA` sem travar!) de **falha incerta** (timeout após envio → retém em `ENVIO_INCERTO` para evitar duplicidade no grupo).
+   - **Cadência Anti-Ban compartilhada por chip:** canais `whatsapp` com `envio_automatico_whatsapp=True` compartilham automaticamente o remetente `whatsapp:padrao` (ou `identidade_remetente` customizada), com intervalo recomendado de 3–5 min + jitter determinístico `SHA-256`, foto carimbada via `Pillow` e reserva durável `transaction.atomic(durable=True)`.
 
-| Etapa | Escopo Principal | Status |
-|---|---|---|
-| **Etapas 0 a 2** | Catálogo por variante, mediana 30d (mín. 7 dias), vínculos de afiliado, reserva durável Telegram, motor de janelas/meia-noite, piso rígido `60s` por remetente, quarentena `1h`–`168h` e auto-abastecimento multi-grupo. | **Concluídas** |
-| **Etapa 3** | Piloto real ao vivo no grupo Telegram `@BeneBenito` (`CanalDestino` `pk=1`), trava de 72h comprovada e edição `[OFERTA ENCERRADA]` validada ao vivo. | **Concluída ao vivo** |
-| **Etapa 4** | Garimpo automático 24h na Shopee Open API (`productOfferV2` + `generateShortLink` com `Sub_id`), comando `coletar_shopee` e coleta periódica acoplada ao `rodar_motor`. | **Concluída ao vivo** |
-| **Etapa 5** | Modelo `Cupom` em `Decimal` (`%` com teto, fixo, mínimo, escopo loja/categoria/anúncios, Pix, 1ª compra, validade) + recálculo obrigatório no instante do envio. | **Concluída ao vivo** |
-| **Etapa 6** | Layout Destaque por blocos configuráveis, foto com marca d'água `@BeneBenito` (`Pillow` + `sendPhoto` + `editMessageCaption`), gancho IA Gemini opcional e carregador automático de `.env`. | **Concluída ao vivo** |
-| **Etapa 7** | Extensão Chrome Manifest V3 (`extensao_chrome/`), API local `/api/extensao/` protegida por `ACHADINHOS_EXTENSAO_TOKEN`, Radar Top 20 ML com auto-token (`/controle/radar-ml/`) e Controle Mobile no Wi-Fi (`/controle/`). | **Código e 85 testes concluídos** *(pronta para teste prático no navegador/celular e commit Git)* |
-
-### Estado atual do Git e do Banco Local
-- **Último commit Git (`HEAD`):** `8b7b28f` (*Etapas 5 e 6 Concluidas*). Os arquivos modificados/novos na árvore de trabalho atual correspondem exclusivamente à **Etapa 7**.
-- **Banco local (`achadinhos.sqlite3`):**
-  - `CanalDestino` `pk=1`: **Telegram Teste BeneBenito** (`@BeneBenito`), ativo com `estilo_mensagem="destaque"`, `enviar_foto=True`, `carimbar_marca_foto=True` e `texto_marca_foto="@BeneBenito"`.
-  - Ofertas reais do Mercado Livre (`https://meli.la/24pK9UL`) e da Shopee já testadas e entregues com sucesso no grupo `@BeneBenito`.
+5. **Achadinhos Hub Web (`/hub/` — Central do Afiliado em `catalogo/views_hub.py`):**
+   - **Visão Geral (`/hub/`):** KPIs do dia, progresso da cota diária por grupo, próximos disparos planejados e controle 1-clique do Motor 24h.
+   - **Garimpar Ofertas (`/hub/garimpo/`):** garimpo interativo ao vivo na Shopee com filtros editáveis (nicho, ordenação, teto `R$`, comissão mín. `%`, ganho estimado `R$/venda`), envio em 1 clique para a fila, botão **Salvar Filtro no Piloto 24h**, Radar Top 20 ML e captura manual.
+   - **Fila & Estúdio de Copy IA (`/hub/fila/`):** modal com **simulação em tempo real da bolha do WhatsApp** (foto + selo `@canal` + Markdown), edição do `Preço "De" Riscado`, seletor de template/cupom e botão **✨ Gerar Nova Copy com Gemini IA**.
+   - **Canais & WhatsApp (`/hub/canais/`):** leitura do QR Code ao vivo, botão de carregar grupos do aparelho pareado em dropdown, botão de mensagem de teste e configuração simples de janelas/cadência.
+   - **Cupons & Piloto 24h (`/hub/automacao/`):** criação rápida de cupons e controle das `BuscaSalva` automáticas.
+   - **Métricas & Ganhos (`/hub/metricas/`):** funil de envios por grupo/loja/categoria, comissão média e rastreio de `Sub_ids` pronto para conciliação de vendas.
 
 ---
 
-## 4. Mapa Rápido do Código e Configuração `.env`
+## 3. Estado Atual do Projeto (Etapas 0 a 8-Hub Concluídas · 90 Testes `OK`)
 
-### Principais arquivos
-- `achadinhos/env.py` e `achadinhos/settings.py` — Carregamento automático do `.env` e liberação automática de IPs privados da rede Wi-Fi local em `ALLOWED_HOSTS`.
-- `achadinhos/urls.py` — Rotas `/admin/`, `/controle/`, `/controle/radar-ml/` e `/api/extensao/*`.
-- `catalogo/models.py` — `Oferta`, `Observacao`, `ContaAfiliado`, `CanalDestino`, `LinkAfiliado`, `Cupom`, `BuscaSalva`, `Publicacao`, `ConfiguracaoMotor`, `ExecucaoMotor`, `ExecucaoColeta`.
-- `catalogo/conectores/shopee.py` e `catalogo/conectores/mercado_livre.py` — Conectores oficiais Shopee Open API e Mercado Livre (com auto-token `client_credentials` e Radar Top 20).
-- `catalogo/cupons.py`, `catalogo/curadoria.py`, `catalogo/apresentacao.py` — Motor de cupons em `Decimal`, regras editoriais/mediana 30d, layout por blocos, `Pillow` watermark e gancho Gemini.
-- `catalogo/servicos.py`, `catalogo/telegram.py`, `catalogo/motor.py` — Transações de fila, envio/edição Telegram com reserva durável e ciclo 24h do motor.
-- `catalogo/captura.py`, `catalogo/views_operacao.py`, `catalogo/templates/catalogo/` — Serviços e telas da Etapa 7 (API 1-clique, Controle Mobile e Radar Top 20 ML).
-- `extensao_chrome/` — Extensão Chrome Manifest V3 (`manifest.json`, `popup.html`, `popup.css`, `popup.js`, `icons/`).
+- **Migrações aplicadas:** `0001` até `0012_copy_ia_preco_original_whatsapp`.
+- **Suíte de testes:** `.\.venv\Scripts\python.exe manage.py test catalogo --no-input` passa **90 testes em ~8s (`OK`, 0 avisos)**.
+- **Dependências Node da ponte WhatsApp:** já instaladas em `whatsapp_bridge/node_modules/`.
+- **Estado do Git:**
+  - A **Etapa 8 — Achadinhos Hub + Copy IA Gemini + WhatsApp Bridge** sucede o commit `a5d7a19` (*Etapa 7 Concluida*).
+- **Validação prática (09/12/2026):** a ponte foi pareada e enviou uma única oferta Shopee ao grupo de teste `teste achadinhos`, com copy gerada pelo Gemini e foto carimbada. O Hub registrou a publicação local `#9` como publicada, com foto e ID externo. A inspeção visual da mensagem recebida no aparelho fica a cargo do operador.
 
-### Variáveis do `.env` (na raiz do projeto)
-```ini
-ACHADINHOS_TELEGRAM_TOKEN=...
-ACHADINHOS_SHOPEE_APP_ID=...
-ACHADINHOS_SHOPEE_SECRET=...
-ACHADINHOS_ML_APP_ID=...
-ACHADINHOS_ML_SECRET=...
-ACHADINHOS_EXTENSAO_TOKEN=achadinhos-local-2026
-# Opcionais:
-# ACHADINHOS_GEMINI_API_KEY=...
-# ACHADINHOS_ALLOWED_HOSTS=...
-```
+### Mapa dos principais arquivos novos/atualizados nesta etapa
+- `catalogo/models.py` e `catalogo/migrations/0012_copy_ia_preco_original_whatsapp.py` — `Observacao.preco_original`, `desconto_loja_percentual`, `EstiloMensagemCanal` (`direto_rapido`, `vitrine_desconto`), `CanalDestino.envio_automatico_whatsapp`, `limpar_titulo_ia` e `Publicacao.titulo_exibicao`.
+- `catalogo/apresentacao.py` e `catalogo/curadoria.py` — Copy estruturada Gemini 2.5 Flash + limpador de SEO + templates WhatsApp/Telegram com `De / Por` e `% DE DESCONTO`.
+- `whatsapp_bridge/package.json`, `whatsapp_bridge/server.js` e `catalogo/whatsapp.py` — Ponte local WhatsApp Multi-Device (Baileys) e cliente Python com distinção definitivo/incerto.
+- `catalogo/motor.py` e `catalogo/servicos.py` — Transporte automático multi-canal (WhatsApp + Telegram) sob reserva durável.
+- `catalogo/views_hub.py`, `catalogo/templates/catalogo/hub/*` e `catalogo/static/catalogo/hub/*` — Aplicação web completa do Achadinhos Hub.
+- `extensao_chrome/popup.html` e `extensao_chrome/popup.js` — Extração de preço riscado (`De`) no ML/Shopee e botão de atalho para `/hub/`.
+- `iniciar_hub.ps1` — Inicializador unificado (Ponte WhatsApp + Hub Web + loop opcional do Motor 24h).
+- `catalogo/tests/test_etapa8_hub_ia_whatsapp.py` — Testes automatizados cobrindo Copy IA, templates `De/Por`, transporte WhatsApp anti-ban e rotas/APIs do Hub.
 
-### Comandos essenciais (PowerShell)
+---
+
+## 4. Comandos Essenciais (PowerShell)
+
 ```powershell
-# Rodar suíte completa de testes (85 testes)
+# Subir TUDO de uma vez (Ponte WhatsApp :3001 + Achadinhos Hub :8000)
+.\iniciar_hub.ps1
+
+# Subir tudo incluindo também o loop contínuo do Motor 24h em background
+.\iniciar_hub.ps1 -IncluirMotorLoop
+
+# Rodar a suíte completa de 90 testes automatizados
 .\.venv\Scripts\python.exe manage.py test catalogo --no-input
 
-# Subir painel Admin + Controle Mobile (/controle/) + API da Extensão Chrome na rede Wi-Fi local
+# Subir serviços separadamente (se preferir terminais individuais)
+node whatsapp_bridge/server.js
 .\.venv\Scripts\python.exe manage.py runserver 0.0.0.0:8000
-
-# Simular ou executar 1 ciclo do motor
-.\.venv\Scripts\python.exe manage.py rodar_motor --simular --uma-vez
-.\.venv\Scripts\python.exe manage.py rodar_motor --executar --uma-vez --canal 1
-
-# Rodar o motor continuamente em loop
 .\.venv\Scripts\python.exe manage.py rodar_motor --executar --intervalo-ciclo 60
 ```
 
----
-
-## 5. Possíveis Próximos Passos (Para escolher na nova conversa)
-
-1. **Validação ao vivo da Etapa 7 + Commit no Git (Recomendado primeiro):**
-   - Carregar `extensao_chrome/` em `chrome://extensions` (Modo do desenvolvedor → Carregar sem compactação), testar uma captura real em 1 clique no Mercado Livre (`meli.la`) e na Shopee (geração automática de `s.shopee.com.br`), conferir `/controle/radar-ml/` e `/controle/` no celular pelo Wi-Fi, e fazer `git commit` + `git push` da Etapa 7.
-2. **Automação do Loop 24h no Windows:**
-   - Criar script/tarefa no **Agendador de Tarefas do Windows (Task Scheduler)** para manter o `rodar_motor --executar` (e/ou `runserver`) rodando em segundo plano automaticamente ao ligar o PC, com log rotativo simples.
-3. **Etapa 8 · Expansão Final do Roteiro (pode ser implementada em partes independentes):**
-   - **8A · Bio Inteligente (`/entrar/<slug>/`):** link único para bio de Instagram/TikTok que redireciona automaticamente para o grupo de WhatsApp/Telegram com vagas disponíveis, registrando cliques separados de ingressos confirmados.
-   - **8B · Conciliação de Comissões e Painel de Ganhos:** importação/consulta de relatórios de comissão da Shopee (por `Sub_id`) e do Mercado Livre (por etiqueta) para visualizar no painel quais canais, categorias e horários estão gerando mais vendas reais.
-   - **8C · Multi-Loja (Amazon, AliExpress e Listas recorrentes):** estender validadores de URL/link e o extrator da `extensao_chrome/` para capturar ofertas da Amazon (`amzn.to` / tag de associado) e AliExpress em 1 clique.
-   - **8D · Ponte Local de WhatsApp (Opcional, em chip pré-pago dedicado):** criar `catalogo/whatsapp.py` integrando com WAHA ou Evolution API local em **chip exclusivo** (nunca no número pessoal), reutilizando toda a reserva durável, foto carimbada e cadência anti-ban de `60s+` do motor.
+### Variáveis do `.env` (já configuradas localmente)
+- `ACHADINHOS_GEMINI_API_KEY` *(ativa)*
+- `ACHADINHOS_SHOPEE_APP_ID` e `ACHADINHOS_SHOPEE_SECRET` *(ativas)*
+- `ACHADINHOS_ML_APP_ID` e `ACHADINHOS_ML_SECRET` *(ativas)*
+- `ACHADINHOS_TELEGRAM_TOKEN` *(ativa)*
+- `ACHADINHOS_EXTENSAO_TOKEN` *(opcional p/ extensão Chrome)*
+- `ACHADINHOS_WHATSAPP_PORT=3001` / `ACHADINHOS_WHATSAPP_TOKEN=...` *(opcionais p/ ponte local)*
 
 ---
 
-## 6. Prompt Pronto para Iniciar a Nova Conversa
+## 5. Próximos Passos / Pontos Futuros do Roadmap
 
-Basta copiar e colar na primeira mensagem da nova conversa aberta nesta pasta:
+1. **Conferência visual no WhatsApp:**
+   - Abrir o grupo `teste achadinhos` e conferir a foto com carimbo, a legenda e o link da publicação enviada na validação da Etapa 8.
+2. **Conciliação Real de Vendas & Comissões no Hub (`/hub/metricas/`):**
+   - Integrar a query `conversionReport` da Shopee Affiliate Open API (cruzando automaticamente os `Sub_ids` de cada grupo!) e importador CSV/relatório do Mercado Livre para exibir **R$ em comissões reais, pedidos, cliques e ROI por grupo/horário/categoria** dentro da aba **Métricas & Ganhos**.
+3. **Expansão Multi-Loja (Amazon & AliExpress):**
+   - Estender validadores, `extensao_chrome/` e Hub para capturar e formatar ofertas da **Amazon (`amzn.to` / tag de associado)** e **AliExpress** com o mesmo padrão de copy IA e `De / Por`.
+4. **Link Inteligente de Bio (`/entrar/<slug>/`) para Captação de Clientes no WhatsApp:**
+   - Rota pública leve para colocar na bio do Instagram/TikTok/Reels que redireciona automaticamente os leads para o Grupo VIP de WhatsApp com vagas disponíveis (rotacionando automaticamente quando um grupo atinge ~1.000 membros) e contabiliza cliques por origem.
+5. **Automação de Inicialização no Windows (Task Scheduler):**
+   - Agendar `iniciar_hub.ps1 -IncluirMotorLoop` ao iniciar o Windows com reconexão automática e log rotativo.
+
+---
+
+## 6. Prompt Pronto para Colar na Próxima Conversa
 
 ```text
-Leia o arquivo docs/CONTINUIDADE_PROJETO.md para carregar o contexto completo do projeto Achadinhos 24h. Confira rapidamente com git status e manage.py test catalogo se os 85 testes seguem passando e me ajude a escolher/executar o próximo passo (validar ao vivo e commitar a Etapa 7 ou iniciar os módulos da Etapa 8).
+Leia o arquivo docs/CONTINUIDADE_PROJETO.md para carregar todo o contexto atualizado do projeto Achadinhos Hub 24h (Django + Copy Gemini IA + Achadinhos Hub Web + WhatsApp Bridge Node.js). Confira rapidamente com git status e manage.py test catalogo se os 90 testes seguem passando e me ajude a escolher/executar o próximo passo.
 ```

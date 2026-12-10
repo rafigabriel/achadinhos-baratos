@@ -1,0 +1,165 @@
+{% extends "catalogo/hub/base_hub.html" %}
+{% block title %}Cupons &amp; Piloto Automático 24h{% endblock %}
+{% block page_title %}Cupons &amp; Piloto Automático 24h{% endblock %}
+{% block page_subtitle %}Cadastre cupons com cálculo exato em Decimal e gerencie suas regras de garimpo recorrente 24h.{% endblock %}
+
+{% block content %}
+<div class="grid-2">
+  <!-- Cadastro Rápido de Cupom -->
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">🎟️ Novo Cupom Inteligente</h2>
+      <span class="badge badge-ok">Recalcula no instante do envio</span>
+    </div>
+
+    <form method="post" action="{% url 'hub_acao_post' %}" style="display:grid;gap:12px;">
+      {% csrf_token %}
+      <input type="hidden" name="acao" value="salvar_cupom">
+      <input type="hidden" name="next" value="{% url 'hub_automacao' %}">
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Plataforma</label>
+          <select name="plataforma">
+            <option value="shopee">Shopee</option>
+            <option value="mercado_livre">Mercado Livre</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Código do Cupom</label>
+          <input type="text" name="codigo" placeholder="Ex.: MELISUPERCLUB (vazio = no anúncio)">
+        </div>
+      </div>
+
+      <div class="field">
+        <label>Nome / Identificação *</label>
+        <input type="text" name="nome" required placeholder="Ex.: Cupom 20% Casa e Cozinha">
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Tipo de Desconto</label>
+          <select name="tipo_desconto">
+            <option value="percentual">Percentual (%)</option>
+            <option value="fixo">Valor Fixo (R$)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>Desconto (% ou R$) *</label>
+          <input type="text" name="valor_desconto" required inputmode="decimal" placeholder="20">
+        </div>
+        <div class="field">
+          <label>Teto Máx (R$)</label>
+          <input type="text" name="teto_desconto" inputmode="decimal" placeholder="Opcional">
+        </div>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label>Pedido Mínimo (R$)</label>
+          <input type="text" name="pedido_minimo" inputmode="decimal" placeholder="0,00">
+        </div>
+        <div class="field">
+          <label>Vence em (horas)</label>
+          <input type="number" name="validade_horas" min="1" max="720" placeholder="Ex.: 24 (opcional)">
+        </div>
+      </div>
+
+      <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;">
+        <input type="checkbox" name="somente_pix" value="1"> Exclusivo para pagamento no Pix
+      </label>
+
+      <button type="submit" class="btn btn-ok">➕ Ativar Cupom</button>
+    </form>
+
+    <div style="margin-top:20px;border-top:1px solid var(--border);padding-top:14px;">
+      <div style="font-size:0.82rem;font-weight:700;color:var(--text-muted);margin-bottom:10px;">CUPONS CADASTRADOS</div>
+      {% for cp in cupons %}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;background:var(--bg-input);">
+          <div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <strong>{{ cp.codigo|default:"No anúncio" }}</strong>
+              <span class="badge {% if cp.plataforma == 'shopee' %}badge-shopee{% else %}badge-ml{% endif %}">{{ cp.get_plataforma_display }}</span>
+              {% if not cp.ativo %}<span class="badge badge-danger">Inativo</span>{% endif %}
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-muted);">
+              {{ cp.nome }} ·
+              {% if cp.tipo_desconto == 'percentual' %}{{ cp.valor_desconto }}% OFF{% else %}R$ {{ cp.valor_desconto }} OFF{% endif %}
+              {% if cp.valido_ate %}· Até {{ cp.valido_ate|date:"d/m H:i" }}{% endif %}
+            </div>
+          </div>
+          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+            {% csrf_token %}
+            <input type="hidden" name="acao" value="alternar_cupom">
+            <input type="hidden" name="cupom_id" value="{{ cp.pk }}">
+            <input type="hidden" name="next" value="{% url 'hub_automacao' %}">
+            <button type="submit" class="btn btn-sm">{% if cp.ativo %}Desativar{% else %}Ativar{% endif %}</button>
+          </form>
+        </div>
+      {% empty %}
+        <div style="font-size:0.84rem;color:var(--text-muted);">Nenhum cupom cadastrado.</div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <!-- Regras de Garimpo Automático 24h -->
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">🤖 Regras de Piloto Automático 24h</h2>
+      <a href="{% url 'hub_garimpo' %}" class="btn btn-sm btn-shopee">+ Criar pelo Garimpo</a>
+    </div>
+
+    {% for b in buscas %}
+      <div style="padding:14px;border:1px solid var(--border);border-radius:12px;margin-bottom:12px;background:var(--bg-input);">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap;">
+          <div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:4px;">
+              <strong>{{ b.nome }}</strong>
+              {% if b.abastecer_fila %}
+                <span class="badge badge-ok">● Piloto 24h Ativo</span>
+              {% else %}
+                <span class="badge badge-warn">Pausada</span>
+              {% endif %}
+            </div>
+            <div style="font-size:0.8rem;color:var(--text-muted);">
+              Termo: <strong>{{ b.termo|default:b.categoria|default:"Geral" }}</strong>
+              {% if b.preco_maximo %}· Até R$ {{ b.preco_maximo }}{% endif %}
+              {% if b.comissao_minima_percentual %}· Mín. {{ b.comissao_minima_percentual }}% comissão{% endif %}
+              {% if b.canal_destino %}· Destino: <strong>{{ b.canal_destino.nome }}</strong>{% endif %}
+            </div>
+            {% if b.ultima_coleta_remota_em %}
+              <div style="font-size:0.75rem;color:var(--text-muted);margin-top:3px;">
+                Último garimpo automático: {{ b.ultima_coleta_remota_em|date:"d/m/Y H:i" }}
+              </div>
+            {% endif %}
+          </div>
+
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            {% if b.plataforma != 'mercado_livre' %}
+              <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="coletar_busca_agora">
+                <input type="hidden" name="busca_id" value="{{ b.pk }}">
+                <input type="hidden" name="next" value="{% url 'hub_automacao' %}">
+                <button type="submit" class="btn btn-sm btn-shopee">⚡ Garimpar Agora</button>
+              </form>
+            {% endif %}
+            <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="alternar_busca">
+              <input type="hidden" name="busca_id" value="{{ b.pk }}">
+              <input type="hidden" name="next" value="{% url 'hub_automacao' %}">
+              <button type="submit" class="btn btn-sm">{% if b.abastecer_fila %}⏸ Pausar{% else %}▶ Ativar 24h{% endif %}</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    {% empty %}
+      <div style="padding:24px;text-align:center;color:var(--text-muted);font-size:0.88rem;">
+        Nenhuma regra 24h criada ainda.<br>
+        Vá em <a href="{% url 'hub_garimpo' %}" style="color:#ff7a5c;">Garimpar Shopee</a>, teste o filtro desejado e clique em <strong>Salvar Filtro no Piloto 24h</strong>!
+      </div>
+    {% endfor %}
+  </section>
+</div>
+{% endblock %}
