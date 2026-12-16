@@ -1,0 +1,13 @@
+<dialog class="hub-modal hub-confirm-dialog" id="hub-confirmacao"
+        aria-labelledby="hub-confirmacao-titulo" aria-describedby="hub-confirmacao-descricao">
+  <span class="hub-confirm-icon">
+    <span data-icone-confirmacao="normal">{% include 'catalogo/hub/icone.html' with nome='review' only %}</span>
+    <span data-icone-confirmacao="perigo" hidden>{% include 'catalogo/hub/icone.html' with nome='trash' only %}</span>
+  </span>
+  <h2 id="hub-confirmacao-titulo"></h2>
+  <p id="hub-confirmacao-descricao"></p>
+  <form method="dialog" class="hub-actions hub-confirm-actions">
+    <button class="btn" value="cancelar" autofocus>Cancelar</button>
+    <button class="btn btn-primary" value="confirmar">Confirmar</button>
+  </form>
+</dialog>

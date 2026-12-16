@@ -2,7 +2,15 @@
 
 O painel reúne ofertas do Mercado Livre e da Shopee e acompanha o preço real por variante. Hoje você pode importar um lote JSON, registrar uma observação pelo painel (com extração automática de IDs da URL) ou consultar o ranking do Mercado Livre com um token de acesso. Buscas salvas podem abastecer e autoaprovar candidatas para múltiplos canais/grupos, e o motor despacha respeitando janela de horário, cota diária, piso mínimo de 60s por número/bot e janela sem repetição de 1h a 7 dias.
 
-O objetivo final — **exclusivamente para uso próprio como afiliado** — é configurar categorias, grupos e horários uma vez e operar tanto o ciclo 24h via API (Shopee e Mercado Livre) quanto a captura rápida em 1 clique por extensão do Chrome, com cálculo automático de cupons no envio e foto com `@canal`. [Roteiro de produto do motor](docs/arquitetura.md#roteiro-de-produto-do-motor-pessoal-24h)
+O objetivo final — **exclusivamente para uso próprio como afiliado** — é configurar categorias, grupos e horários uma vez e operar tanto o ciclo 24h via API (Shopee e Mercado Livre) quanto a captura rápida em 1 clique por extensão do Chrome, com cálculo automático de cupons no envio e foto do produto. [Roteiro de produto do motor](docs/arquitetura.md#roteiro-de-produto-do-motor-pessoal-24h)
+
+## Atualização da fila para quem já usa o Hub
+
+1. Pare o motor e o painel. Faça uma cópia do banco configurado em `ACHADINHOS_DB` e guarde-a até conferir a atualização.
+2. Execute `.\.venv\Scripts\python.exe manage.py migrate`. A migração `0021_protecoes_da_fila` devolve para **Em revisão** as aprovações antigas sem reserva, horário de publicação ou ID externo. Preserva o histórico e as tentativas incertas. Reverter a migração não restaura as aprovações automaticamente.
+3. Recarregue a extensão em `chrome://extensions` e reinicie o painel. Antes de retomar o motor, confira os grupos. Para reaproveitar cada mensagem antiga, use **Editar mensagem → Sugerir outro texto**, revise os valores e o link, depois aprove. No admin, use **Regerar mensagem padrão**.
+
+O [guia do painel](docs/painel.md) detalha o envio imediato, a seleção de cupons e a recuperação de envios incertos.
 
 ## Primeiro uso no Windows
 
@@ -45,6 +53,12 @@ Em um banco vazio, o importador grava **duas ofertas e três observações**. De
 6. Para encerrar, pressione `Ctrl+C` no terminal. Na próxima sessão, execute apenas o comando `runserver`.
 
 ## Usar com ofertas próprias
+
+Para usar o WhatsApp, instale o Node.js e rode `npm ci --prefix whatsapp_bridge` na raiz do projeto uma vez. Tanto `manage.py runserver` quanto `iniciar_hub.ps1` iniciam a ponte local automaticamente ou reaproveitam a que já estiver rodando. Se a ponte falhar, o terminal avisa e o Hub continua disponível.
+
+Abra [o Achadinhos Hub](http://127.0.0.1:8000/hub/). Em **Grupos**, conecte o WhatsApp ou confirme um grupo do Telegram e escolha os dias, horários, limite de posts e intervalo. Um grupo novo começa pausado. Em **Busca automática**, salve os filtros e escolha os grupos e se as ofertas passam por revisão. Em **Hoje**, use **Ativar automação** quando os destinos estiverem prontos. O computador que roda o Hub deve permanecer ligado para continuar os envios.
+
+Uma conta comum do Django com a permissão **Pode operar o Achadinhos Hub** pode usar o Hub. Para acessar pelo celular na mesma rede, inicie o Hub com `iniciar_hub.ps1`, inclua o endereço local do computador em `ACHADINHOS_ALLOWED_HOSTS` e abra `/hub/` nesse endereço. Os dois dispositivos compartilham as mesmas configurações e a mesma fila.
 
 Você pode lançar ofertas reais direto pelo botão **Registrar observação** descrito no [guia do painel](docs/painel.md) ou usar lotes em arquivo conforme o [guia de importação](docs/importacao.md). O [guia do painel](docs/painel.md) cobre contas de afiliado, canais de destino, geração assistida de links, fila de curadoria, envio ao Telegram/WhatsApp e permissões de equipe. A [arquitetura e o roteiro de evolução](docs/arquitetura.md) explicam a identidade das ofertas, a mediana de 30 dias, as travas de publicação e onde conectar as futuras APIs.
 

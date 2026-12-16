@@ -29,6 +29,7 @@ from .models import (
     TipoDescontoCupom,
     _validar_estrutura_https,
     validar_url_produto,
+    validar_url_afiliado,
 )
 from .servicos import (
     aprovar_publicacao,
@@ -146,18 +147,30 @@ def extrair_identidade_url_oferta(
             plat = Plataforma.MERCADO_LIVRE
         elif host == "shopee.com.br" or host.endswith(".shopee.com.br"):
             plat = Plataforma.SHOPEE
+        elif host in {"amazon.com.br", "www.amazon.com.br"}:
+            plat = Plataforma.AMAZON
         else:
             raise ValidationError(
-                {"url": "Use uma URL HTTPS de produto do Mercado Livre (.com.br) ou da Shopee (.com.br)."}
+                {"url": "Use o endereço completo do produto na Shopee, no Mercado Livre ou na Amazon Brasil."}
             )
 
-    if plat not in {Plataforma.MERCADO_LIVRE, Plataforma.SHOPEE}:
-        raise ValidationError({"plataforma": "Plataforma inválida. Escolha Mercado Livre ou Shopee."})
+    if plat not in Plataforma.values:
+        raise ValidationError({"plataforma": "Escolha uma das lojas disponíveis."})
 
     validar_url_produto(plat, url_sem_frag)
     variante = (variante_informada or "").strip()[:160] or "padrao"
     anuncio_inf = (anuncio_id_informado or "").strip()
     vendedor_inf = (vendedor_id_informado or "").strip()
+
+    if plat == Plataforma.AMAZON:
+        match = re.search(r"/(?:dp|gp/product)/([a-z0-9]{10})(?:/|$)", partes_orig.path, flags=re.IGNORECASE)
+        if not match:
+            raise ValidationError({"url": "Cole o endereço completo do produto na Amazon Brasil."})
+        asin = match[1].upper()
+        return {
+            "plataforma": plat, "url": f"https://www.amazon.com.br/dp/{asin}",
+            "anuncio_id": asin, "vendedor_id": "amazon_br", "variante": variante,
+        }
 
     if plat == Plataforma.SHOPEE:
         caminho = partes_orig.path or ""
@@ -285,11 +298,7 @@ def garantir_conta_afiliado_padrao(plataforma: str, conta_id: int | None = None)
     if plataforma == Plataforma.SHOPEE and shopee_api_configurada():
         return garantir_conta_shopee_ativa()
 
-    nome_padrao = (
-        "Conta Pessoal Mercado Livre"
-        if plataforma == Plataforma.MERCADO_LIVRE
-        else "Conta Pessoal Shopee"
-    )
+    nome_padrao = f"Conta Pessoal {Plataforma(plataforma).label}"
     conta, _ = ContaAfiliado.objects.get_or_create(
         nome=nome_padrao,
         defaults={
@@ -450,37 +459,17 @@ def importar_cupons_1clique(lista_cupons: list[dict], *, agora=None) -> list[Cup
 
 
 def _resolver_canais_captura(plataforma: str, dados: dict) -> list[CanalDestino]:
-    ids_brutos = dados.get("canais_ids")
-    canal_unico = dados.get("canal_id")
-    ids_pedidos: list[int] = []
-
-    if isinstance(ids_brutos, list):
-        for v in ids_brutos:
-            try:
-                ids_pedidos.append(int(v))
-            except (TypeError, ValueError):
-                raise ValidationError({"canais_ids": "IDs de canais devem ser numéricos."}) from None
-    elif canal_unico not in (None, ""):
-        try:
-            ids_pedidos.append(int(canal_unico))
-        except (TypeError, ValueError):
-            raise ValidationError({"canal_id": "ID do canal deve ser numérico."}) from None
-
-    qs_base = CanalDestino.objects.filter(ativo=True).order_by("pk")
-    if ids_pedidos:
-        canais = [c for c in qs_base.filter(pk__in=ids_pedidos) if c.aceita_plataforma(plataforma)]
-        if not canais:
-            raise ValidationError(
-                {"canais_ids": "Nenhum dos canais selecionados está ativo e habilitado para esta plataforma."}
-            )
-        return canais
-
-    canais = [c for c in qs_base if c.aceita_plataforma(plataforma)]
-    if not canais:
-        rotulo = "Mercado Livre" if plataforma == Plataforma.MERCADO_LIVRE else "Shopee"
-        raise ValidationError(
-            {"canais_ids": f"Não há nenhum canal ativo habilitado para {rotulo}. Habilite a plataforma no canal."}
-        )
+    selecionados = dados.get("canais_ids", [dados.get("canal_id")])
+    if not isinstance(selecionados, list) or not selecionados:
+        raise ValidationError({"canais_ids": "Escolha pelo menos um grupo para a oferta."})
+    ids = set()
+    for valor in selecionados:
+        if not str(valor).isascii() or not str(valor).isdigit() or len(str(valor)) > 18 or int(valor) < 1:
+            raise ValidationError({"canais_ids": "Escolha um grupo válido para a oferta."})
+        ids.add(int(valor))
+    canais = list(CanalDestino.objects.filter(pk__in=ids, ativo=True, excluido_em__isnull=True).order_by("pk"))
+    if len(canais) != len(ids) or any(not c.aceita_plataforma(plataforma) for c in canais):
+        raise ValidationError({"canais_ids": "Confira se todos os grupos estão ativos e aceitam esta loja."})
     return canais
 
 
@@ -512,9 +501,10 @@ def capturar_oferta_1clique(
         raise ValidationError({"titulo": "Informe o título do produto."})
 
     preco = interpretar_decimal_br(dados.get("preco"), "preco")
-    categoria = str(dados.get("categoria") or "").strip()[:160] or (
-        "Achadinhos ML" if plataforma == Plataforma.MERCADO_LIVRE else "Achadinhos Shopee"
-    )
+    categoria = str(dados.get("categoria") or "").strip()[:160] or {
+        Plataforma.MERCADO_LIVRE: "Achadinhos ML", Plataforma.SHOPEE: "Achadinhos Shopee",
+        Plataforma.AMAZON: "Amazon",
+    }[plataforma]
 
     img_bruta = str(dados.get("imagem_url") or "").strip()
     if img_bruta.startswith("http://"):
@@ -546,8 +536,16 @@ def capturar_oferta_1clique(
     conta_id_raw = dados.get("conta_id")
     conta_id = int(conta_id_raw) if conta_id_raw not in (None, "") else None
     url_afiliado_manual = str(dados.get("url_afiliado") or "").strip()
+    if plataforma == Plataforma.AMAZON:
+        url_afiliado_manual = url_afiliado_manual or str(dados.get("url") or "").strip()
+        validar_url_afiliado(plataforma, url_afiliado_manual)
+        link_ident = extrair_identidade_url_oferta(url_afiliado_manual)
+        if link_ident["anuncio_id"] != ident["anuncio_id"]:
+            raise ValidationError("O link de associado deve abrir o mesmo produto da Amazon.")
     etiqueta_manual = str(dados.get("etiqueta") or "").strip()[:120]
-    aprovar_direto = bool(dados.get("aprovar_direto", True))
+    aprovar_direto = dados.get("aprovar_direto", False)
+    if not isinstance(aprovar_direto, bool):
+        raise ValidationError({"aprovar_direto": "Informe a aprovação como verdadeiro ou falso."})
 
     preco_original = None
     if dados.get("preco_original") not in (None, ""):

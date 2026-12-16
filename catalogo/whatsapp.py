@@ -4,6 +4,13 @@ import base64
 import errno
 import json
 import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -11,8 +18,13 @@ from urllib.request import Request, urlopen
 
 VARIAVEL_WHATSAPP_URL = "ACHADINHOS_WHATSAPP_URL"
 VARIAVEL_WHATSAPP_TOKEN = "ACHADINHOS_WHATSAPP_TOKEN"
+VARIAVEL_WHATSAPP_AUTOSTART = "ACHADINHOS_WHATSAPP_AUTOSTART"
+VARIAVEL_WHATSAPP_PORTA = "ACHADINHOS_WHATSAPP_PORT"
 URL_WHATSAPP_PADRAO = "http://127.0.0.1:3001"
 LIMITE_LEGENDA_FOTO_WHATSAPP = 2048
+
+_LOCK_AUTOSTART = threading.Lock()
+_RAIZ_PROJETO = Path(__file__).resolve().parent.parent
 
 
 class ErroWhatsApp(RuntimeError):
@@ -28,17 +40,22 @@ class ErroWhatsAppIncerto(ErroWhatsApp):
 
 
 def obter_url_whatsapp_bridge(url: str | None = None) -> str:
-    bruta = (os.environ.get(VARIAVEL_WHATSAPP_URL, URL_WHATSAPP_PADRAO) if url is None else url).strip()
+    bruta = (os.environ.get(VARIAVEL_WHATSAPP_URL, "") if url is None else url).strip()
     if not bruta:
-        bruta = URL_WHATSAPP_PADRAO
+        porta = os.environ.get(VARIAVEL_WHATSAPP_PORTA, "").strip()
+        bruta = f"http://127.0.0.1:{porta}" if porta else URL_WHATSAPP_PADRAO
     bruta = bruta.rstrip("/")
-    partes = urlsplit(bruta)
-    host = (partes.hostname or "").lower()
+    try:
+        partes = urlsplit(bruta)
+        host = (partes.hostname or "").lower()
+        porta = partes.port
+    except ValueError:
+        raise ErroWhatsAppDefinitivo("Confira a URL e a porta configuradas para a ponte WhatsApp.") from None
     if partes.scheme == "http" and host not in {"127.0.0.1", "localhost"}:
         raise ErroWhatsAppDefinitivo(
             "Por segurança, conexões HTTP sem TLS com a ponte WhatsApp só são permitidas em 127.0.0.1/localhost."
         )
-    if partes.scheme not in {"http", "https"} or not host:
+    if partes.scheme not in {"http", "https"} or not host or porta == 0:
         raise ErroWhatsAppDefinitivo("URL da ponte WhatsApp inválida em ACHADINHOS_WHATSAPP_URL.")
     return bruta
 
@@ -58,6 +75,105 @@ def _eh_recusa_conexao_local(exc: BaseException) -> bool:
         return True
     texto = str(exc).lower()
     return "10061" in texto or "connection refused" in texto or "recusou ativamente" in texto
+
+
+def _autostart_habilitado() -> bool:
+    if "test" in sys.argv:
+        return False
+    flag = os.environ.get(VARIAVEL_WHATSAPP_AUTOSTART, "1").strip().lower()
+    return flag not in {"0", "false", "no", "off"}
+
+
+def _porta_local_aberta(host: str, porta: int, timeout: float = 0.35) -> bool:
+    try:
+        with socket.create_connection((host, porta), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _localizar_binario_node() -> str:
+    encontrado = shutil.which("node")
+    if encontrado:
+        return encontrado
+    for candidato in (
+        r"C:\Program Files\nodejs\node.exe",
+        r"C:\Program Files (x86)\nodejs\node.exe",
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ):
+        if os.path.exists(candidato):
+            return candidato
+    return ""
+
+
+def _ponte_responde(url: str) -> bool:
+    chave = obter_token_whatsapp_bridge()
+    cabecalhos = {"X-WhatsApp-Token": chave} if chave else {}
+    try:
+        with urlopen(Request(f"{url}/status", headers=cabecalhos), timeout=0.6) as resposta:
+            dados = json.loads(resposta.read(2_000_000))
+    except (OSError, ValueError):
+        return False
+    return isinstance(dados, dict) and dados.get("ok") is True and isinstance(dados.get("connected"), bool)
+
+
+def garantir_bridge_whatsapp_local(*, base_url: str | None = None, aguardar_segundos: float = 8.0) -> bool:
+    """Reaproveita a ponte local ou inicia o Node e aguarda a resposta de /status."""
+    if not _autostart_habilitado():
+        return False
+    url_efetiva = obter_url_whatsapp_bridge(base_url)
+    partes = urlsplit(url_efetiva)
+    if partes.scheme != "http" or partes.hostname not in {"127.0.0.1", "localhost"}:
+        return False
+    porta = partes.port or 80
+    url_local = f"http://127.0.0.1:{porta}"
+
+    with _LOCK_AUTOSTART:
+        if _ponte_responde(url_local):
+            return True
+        if _porta_local_aberta("127.0.0.1", porta):
+            raise ErroWhatsAppDefinitivo(
+                f"A porta {porta} está ocupada, mas a ponte não respondeu. Confira a porta e o token do WhatsApp."
+            )
+
+        pasta_bridge = _RAIZ_PROJETO / "whatsapp_bridge"
+        node_bin = _localizar_binario_node()
+        if not node_bin:
+            raise ErroWhatsAppDefinitivo("Instale o Node.js para iniciar a ponte local.")
+        if not (pasta_bridge / "node_modules" / "@whiskeysockets" / "baileys").is_dir():
+            raise ErroWhatsAppDefinitivo("Instale as dependências da ponte com npm ci --prefix whatsapp_bridge.")
+        pasta_sessao = _RAIZ_PROJETO / ".whatsapp_session"
+        caminho_log = pasta_sessao / "bridge.log"
+
+        env_filho = os.environ.copy()
+        env_filho[VARIAVEL_WHATSAPP_PORTA] = str(porta)
+
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        try:
+            pasta_sessao.mkdir(parents=True, exist_ok=True)
+            with caminho_log.open("ab") as arq_log:
+                processo = subprocess.Popen(
+                    [node_bin, str(pasta_bridge / "server.js")],
+                    cwd=pasta_bridge,
+                    env=env_filho,
+                    stdin=subprocess.DEVNULL,
+                    stdout=arq_log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags,
+                    start_new_session=os.name != "nt",
+                )
+        except OSError as exc:
+            raise ErroWhatsAppDefinitivo(f"Não foi possível iniciar a ponte local: {exc.strerror or exc}.") from None
+
+        prazo = time.monotonic() + aguardar_segundos
+        while time.monotonic() < prazo:
+            if _ponte_responde(url_local):
+                return True
+            if processo.poll() is not None:
+                break
+            time.sleep(0.18)
+        raise ErroWhatsAppDefinitivo("A ponte local não ficou pronta. Consulte .whatsapp_session/bridge.log.")
 
 
 def _requisitar_bridge(
@@ -116,9 +232,12 @@ def _requisitar_bridge(
         raise ErroWhatsAppDefinitivo(f"Erro na ponte WhatsApp ({exc.code}): {msg_limpa}") from None
     except (URLError, TimeoutError, OSError) as exc:
         if _eh_recusa_conexao_local(exc):
-            raise ErroWhatsAppDefinitivo(
-                "A ponte local do WhatsApp não está rodando em 127.0.0.1:3001. Inicie o serviço WhatsApp Bridge."
-            ) from None
+            if cliente_http is None and garantir_bridge_whatsapp_local(base_url=url_base, aguardar_segundos=4.0):
+                return _requisitar_bridge(
+                    caminho, metodo=metodo, carga=carga, base_url=url_base, token=chave,
+                    cliente_http=executor, timeout=timeout, operacao_envio=operacao_envio,
+                )
+            raise ErroWhatsAppDefinitivo("A conexão com a ponte do WhatsApp foi recusada.") from None
         if operacao_envio:
             raise ErroWhatsAppIncerto(
                 f"Timeout ou queda de conexão com a ponte WhatsApp durante o disparo (resultado incerto): {exc}"
@@ -180,7 +299,7 @@ def iniciar_conexao_whatsapp(*, base_url: str | None = None, token: str | None =
         base_url=base_url,
         token=token,
         cliente_http=cliente_http,
-        timeout=6,
+        timeout=10,
     )
 
 

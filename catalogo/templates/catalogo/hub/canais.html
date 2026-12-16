@@ -1,343 +1,164 @@
-{% extends "catalogo/hub/base_hub.html" %}
-{% block title %}Canais &amp; Conexão WhatsApp{% endblock %}
-{% block page_title %}Canais &amp; Automação de WhatsApp{% endblock %}
-{% block page_subtitle %}Conecte seu chip dedicado via QR Code, selecione seus grupos e configure o template e ritmo seguro de postagem.{% endblock %}
-
+{% extends 'catalogo/hub/base_hub.html' %}
+{% load static %}
+{% block title %}Grupos{% endblock %}
+{% block page_title %}Grupos{% endblock %}
+{% block page_subtitle %}Escolha onde e quando suas ofertas serão publicadas.{% endblock %}
 {% block content %}
-<div class="grid-2" style="margin-bottom:24px;">
-  <!-- Painel de Pareamento QR Code WhatsApp -->
-  <section class="hub-card">
-    <div class="hub-card-header">
-      <h2 class="hub-card-title">💬 Conexão WhatsApp (Ponte Local)</h2>
-      <span id="wa-badge-topo" class="badge {% if status_wa.connected %}badge-wa{% elif status_wa.bridge_online %}badge-warn{% else %}badge-danger{% endif %}">
-        {% if status_wa.connected %}● Conectado{% elif status_wa.bridge_online %}● Aguardando QR Code{% else %}● Serviço Desligado{% endif %}
-      </span>
-    </div>
-
-    <div id="wa-box-conteudo">
-      {% if not status_wa.bridge_online %}
-        <div class="hub-alert warning">
-          <strong>Ponte WhatsApp local não detectada em <code>127.0.0.1:3001</code>.</strong><br>
-          Inicie com <code>node whatsapp_bridge/server.js</code> (ou pelo script unificado do Hub) para gerar o QR Code.
-        </div>
-      {% elif status_wa.connected %}
-        <div class="hub-alert success" style="margin-bottom:14px;">
-          ✅ <strong>Aparelho pareado e pronto para disparos automáticos!</strong><br>
-          Identificação: <strong>{{ status_wa.me.nome|default:"WhatsApp Conectado" }}</strong> ({{ status_wa.me.id }})
-        </div>
-      {% endif %}
-
-      <div id="wa-qr-container" style="text-align:center;margin:14px 0;{% if not status_wa.qr_data_url %}display:none;{% endif %}">
-        <div style="background:#fff;display:inline-block;padding:12px;border-radius:14px;">
-          <img id="wa-qr-img" src="{{ status_wa.qr_data_url }}" alt="QR Code WhatsApp" style="width:230px;height:230px;display:block;">
-        </div>
-        <p style="font-size:0.82rem;color:var(--text-muted);margin-top:8px;">
-          No WhatsApp do chip disparador: <strong>Aparelhos conectados &rarr; Conectar aparelho</strong>
-        </p>
-      </div>
-    </div>
-
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
-      <button type="button" class="btn btn-sm btn-wa" onclick="acaoBridgeWhatsApp('conectar')">🔄 Gerar / Atualizar QR Code</button>
-      <button type="button" class="btn btn-sm" onclick="atualizarStatusWhatsApp(true)">📲 Carregar Grupos ({{ grupos_wa|length }})</button>
-      {% if status_wa.connected %}
-        <button type="button" class="btn btn-sm btn-danger-ghost" onclick="acaoBridgeWhatsApp('desconectar')">🔌 Desconectar Chip</button>
-      {% endif %}
-    </div>
-
-    <div style="margin-top:16px;padding:12px 14px;border-radius:12px;background:var(--bg-input);border:1px solid var(--border);font-size:0.8rem;color:var(--text-muted);">
-      <strong style="color:var(--text-main);">🛡️ Checklist Anti-Ban Recomendado:</strong>
-      <div style="margin-top:4px;">1. Mantenha seu número pessoal como <em>Dono</em> do grupo e conecte aqui um <strong>chip secundário como Admin</strong>.</div>
-      <div>2. Use intervalo de <strong>3 a 5 minutos</strong> entre ofertas e janela diurna (ex.: 08h às 22h).</div>
-      <div>3. O motor aplica presença de digitação humana, foto carimbada e trava anti-duplicidade automaticamente.</div>
-    </div>
-  </section>
-
-  <!-- Formulário Simples para Adicionar / Editar Canal -->
-  <section class="hub-card">
-    <div class="hub-card-header">
-      <h2 class="hub-card-title" id="form-canal-titulo">➕ Novo Grupo / Canal de Divulgação</h2>
-      <button type="button" class="btn btn-sm" onclick="limparFormCanal()">Limpar</button>
-    </div>
-
-    <form method="post" action="{% url 'hub_acao_post' %}" id="form-canal" style="display:grid;gap:12px;">
-      {% csrf_token %}
-      <input type="hidden" name="acao" value="salvar_canal">
-      <input type="hidden" name="canal_id" id="fld-canal-id" value="">
-      <input type="hidden" name="next" value="{% url 'hub_canais' %}">
-
-      <div class="filter-grid">
-        <div class="field">
-          <label>Plataforma de Mensagens</label>
-          <select name="tipo" id="fld-tipo" onchange="alternarCamposTipoCanal()">
-            <option value="whatsapp">💬 Grupo / Canal de WhatsApp</option>
-            <option value="telegram">✈️ Grupo / Canal de Telegram</option>
-          </select>
-        </div>
-        <div class="field">
-          <label>Nome Interno do Canal *</label>
-          <input type="text" name="nome" id="fld-nome" required placeholder="Ex.: Achadinhos VIP WhatsApp #1">
-        </div>
-      </div>
-
-      <div class="field" id="wrap-select-grupos-wa">
-        <label>Escolher Grupo do WhatsApp Conectado</label>
-        <select name="grupo_whatsapp_jid" id="fld-grupo-wa" onchange="preencherJidGrupo(this)">
-          <option value="">-- Selecione um grupo carregado ou digite o ID abaixo --</option>
-          {% for g in grupos_wa %}
-            <option value="{{ g.jid }}">{{ g.nome }} ({{ g.participantes }} membros)</option>
+<nav class="workspace-jumps" aria-label="Nesta página"><a href="#lista-grupos">Seus grupos</a><a href="#configurar-grupos">{% if canal_editando %}Editar grupo{% else %}Adicionar grupo{% endif %}</a></nav>
+<div class="hub-workspace management-workspace">
+  <section id="lista-grupos" class="hub-card hub-stack">
+    <h2 class="hub-card-title">Seus grupos</h2>
+    <ul class="hub-list">
+      {% for item in canais_detalhe %}{% with c=item.obj %}
+        <li>
+          <strong>{{ c.nome }}</strong>
+          <p class="hub-help">{% if c.tipo == 'whatsapp' %}WhatsApp{% else %}Telegram{% endif %} · {% if not c.ativo %}Desativado{% elif c.pausado %}Pausado{% else %}Envios liberados{% endif %}</p>
+          <p>{% if c.operar_24h %}Qualquer horário{% else %}Das {{ c.janela_inicio|time:'H:i' }} às {{ c.janela_fim|time:'H:i' }}{% endif %} · {{ item.enviadas_hoje }} de {{ c.limite_diario }} hoje · Pelo menos {{ item.intervalo_min }} min entre posts</p>
+          <div class="hub-actions">
+            <a class="btn btn-sm" href="{% url 'hub_editar_canal' c.pk %}#configurar-grupos">Editar</a>
+            <form method="post" action="{% url 'hub_acao_post' %}">
+              {% csrf_token %}
+              <input type="hidden" name="acao" value="alternar_pausa_canal">
+              <input type="hidden" name="canal_id" value="{{ c.pk }}">
+              <input type="hidden" name="next" value="{% url 'hub_canais' %}">
+              <button class="btn btn-sm">{% if c.pausado %}Ativar envios{% else %}Pausar envios{% endif %}</button>
+            </form>
+            {% if c.identificador_externo and c.ativo %}
+              <form method="post" action="{% url 'hub_acao_post' %}"
+                    data-confirmar-titulo="Enviar mensagem de teste?"
+                    data-confirmar-mensagem="O Hub vai enviar uma mensagem de teste para “{{ c.nome }}”."
+                    data-confirmar-rotulo="Enviar teste">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="testar_grupo">
+                <input type="hidden" name="canal_id" value="{{ c.pk }}">
+                <input type="hidden" name="next" value="{% url 'hub_canais' %}">
+                <button class="btn btn-sm" type="button" data-abrir-confirmacao aria-haspopup="dialog">Enviar teste</button>
+              </form>
+            {% endif %}
+            <a class="btn btn-sm btn-danger-ghost" href="{% url 'hub_canais' %}?excluir={{ c.pk }}"
+               aria-label="Excluir {{ c.nome }}" aria-haspopup="dialog" data-abrir-exclusao-grupo="{{ c.pk }}">Excluir</a>
+          </div>
+        </li>
+      {% endwith %}{% empty %}
+        <li>Adicione um grupo para configurar os envios.</li>
+      {% endfor %}
+    </ul>
+    {% if grupos_excluidos %}
+      <details class="deleted-items">
+        <summary>Grupos excluídos</summary>
+        <ul class="hub-list">
+          {% for grupo in grupos_excluidos %}
+            <li class="deleted-item">
+              <div><strong>{{ grupo.nome }}</strong><p class="hub-help">Excluído em {{ grupo.excluido_em|date:'d/m/Y, H:i' }}</p></div>
+              <form method="post" action="{% url 'hub_acao_post' %}">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="restaurar_grupo">
+                <input type="hidden" name="canal_id" value="{{ grupo.pk }}">
+                <input type="hidden" name="next" value="{% url 'hub_canais' %}">
+                <button class="btn btn-sm" aria-label="Restaurar {{ grupo.nome }}">Restaurar</button>
+              </form>
+            </li>
           {% endfor %}
-        </select>
-      </div>
-
-      <div class="filter-grid">
-        <div class="field">
-          <label id="lbl-identificador">ID do Grupo WhatsApp (@g.us) ou @canal Telegram</label>
-          <input type="text" name="identificador_externo" id="fld-ident" placeholder="Ex.: 120363012345678@g.us ou @MeuCanal">
+        </ul>
+      </details>
+    {% endif %}
+  </section>
+  <section id="configurar-grupos" class="hub-card hub-stack">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">{% if canal_editando %}Editar grupo{% else %}Adicionar grupo{% endif %}</h2>
+      {% if canal_editando %}<a class="btn btn-sm" href="{% url 'hub_canais' %}">Voltar</a>{% endif %}
+    </div>
+    <form method="post" class="hub-form" id="form-grupo" data-whatsapp="{% url 'hub_api_whatsapp_acao' %}" data-status="{% url 'hub_api_whatsapp_status' %}" data-telegram="{% url 'hub_api_telegram' %}">
+      {% csrf_token %}
+      {{ form_grupo.non_field_errors }}
+      <fieldset class="hub-stack">
+        <legend>Escolher o grupo</legend>
+        {{ form_grupo.tipo.as_field_group }}
+        <div id="grupo-whatsapp" class="hub-stack">
+          <div class="hub-actions">
+            <button type="button" class="btn" id="wa-conectar">{% if status_wa.connected %}Reconectar WhatsApp{% else %}Conectar WhatsApp{% endif %}</button>
+            <button type="button" class="btn" id="wa-atualizar">Atualizar lista de grupos</button>
+          </div>
+          <p id="wa-estado" class="hub-help" role="status" data-estado="{{ status_wa.state }}">
+            {% if status_wa.connected %}WhatsApp conectado
+            {% elif not status_wa.bridge_online %}WhatsApp indisponível. Verifique se o Hub está aberto no computador.
+            {% elif status_wa.last_error %}{{ status_wa.last_error }}
+            {% elif status_wa.qr_data_url %}Escaneie o QR Code com o celular.
+            {% elif status_wa.state == 'needs_pairing' %}Clique em Conectar WhatsApp para vincular o aparelho.
+            {% else %}Aguardando conexão do WhatsApp.
+            {% endif %}
+          </p>
+          <div id="wa-qr"{% if not status_wa.qr_data_url %} hidden{% endif %}>
+            <img class="hub-qr" id="wa-qr-imagem"{% if status_wa.qr_data_url %} src="{{ status_wa.qr_data_url }}"{% endif %} alt="Código para conectar o WhatsApp">
+            <p class="hub-help">Abra o WhatsApp em Aparelhos conectados e escaneie o código. Se estiver no mesmo celular, abra esta tela no computador.</p>
+          </div>
+          <div><label for="wa-grupo">Grupo do WhatsApp</label>
+            <select id="wa-grupo">
+              <option value="">Escolha pelo nome</option>
+              {% for grupo in grupos_wa %}<option value="{{ grupo.jid }}"{% if grupo.pode_publicar is False %} disabled{% endif %}>{{ grupo.nome }}{% if grupo.pode_publicar is False %} (sem permissão de publicar){% endif %}</option>{% endfor %}
+            </select>
+          </div>
         </div>
-        <div class="field">
-          <label>Sub_id / Etiqueta de Rastreio</label>
-          <input type="text" name="sub_id_padrao" id="fld-subid" placeholder="Ex.: wa_vip1">
+        <div id="grupo-telegram" class="hub-stack" hidden>
+          <div class="hub-actions">
+            <button type="button" class="btn" id="tg-codigo">Conectar grupo do Telegram</button>
+            <button type="button" class="btn" id="tg-conferir" hidden>Conferir código</button>
+          </div>
+          <p id="tg-instrucao" class="hub-help" role="status"></p>
+          <div id="tg-mensagem" hidden><label for="tg-comando">Comando para enviar no grupo</label><input id="tg-comando" readonly></div>
+          <details>
+            <summary>Usar o nome de um canal público</summary>
+            <label for="tg-endereco">Nome público do canal</label>
+            <input id="tg-endereco" placeholder="@meucanal">
+            <button type="button" class="btn" id="tg-verificar">Verificar destino</button>
+          </details>
         </div>
-      </div>
-
-      <div class="filter-grid">
-        <div class="field">
-          <label>Template Visual das Ofertas</label>
-          <select name="estilo_mensagem" id="fld-estilo">
-            <option value="vitrine_desconto" selected>Vitrine Desconto (% OFF + De/Por + CTA)</option>
-            <option value="direto_rapido">Direto / Flash (Estilo Lobão enxuto)</option>
-            <option value="destaque">Destaque por Blocos</option>
-            <option value="classico">Clássico Editorial</option>
-          </select>
+        {{ form_grupo.identificador_externo.as_hidden }}{{ form_grupo.identificador_externo.errors }}
+        {{ form_grupo.nome.as_field_group }}
+      </fieldset>
+      <fieldset class="hub-stack">
+        <legend>Programar os posts</legend>
+        {{ form_grupo.dias.as_field_group }}
+        <label class="hub-choice">{{ form_grupo.operar_24h }} {{ form_grupo.operar_24h.label }}</label>
+        <div class="form-grid" id="faixa-horario">
+          <div>{{ form_grupo.janela_inicio.as_field_group }}</div><div>{{ form_grupo.janela_fim.as_field_group }}</div>
         </div>
-        <div class="field">
-          <label>Selo Marca d'Água na Foto</label>
-          <input type="text" name="texto_marca_foto" id="fld-marca" placeholder="Ex.: @AchadinhosVIP">
+        <div class="form-grid">
+          <div>{{ form_grupo.limite_diario.as_field_group }}</div><div>{{ form_grupo.intervalo.as_field_group }}</div>
         </div>
-      </div>
-
-      <div class="filter-grid">
-        <div class="field">
-          <label>Intervalo Mínimo (minutos)</label>
-          <input type="number" name="intervalo_minutos" id="fld-intervalo" min="1" max="240" value="4">
+        <p class="hub-help" id="resumo-grupo" aria-live="polite">O limite diário vale para todas as lojas do grupo.</p>
+      </fieldset>
+      <fieldset class="hub-stack">
+        <legend>Lojas deste grupo</legend>
+        <div>
+          <label class="hub-choice">{{ form_grupo.aceita_shopee }} Shopee</label>
+          <label class="hub-choice">{{ form_grupo.aceita_mercado_livre }} Mercado Livre</label>
+          <label class="hub-choice">{{ form_grupo.aceita_amazon }} Amazon</label>
+          {{ form_grupo.aceita_mercado_livre.errors }}{{ form_grupo.aceita_amazon.errors }}{{ form_grupo.publico.errors }}
         </div>
-        <div class="field">
-          <label>Limite Diário de Posts</label>
-          <input type="number" name="limite_diario" id="fld-limite" min="1" max="500" value="35">
-        </div>
-        <div class="field">
-          <label>Início</label>
-          <input type="time" name="janela_inicio" id="fld-inicio" value="08:00">
-        </div>
-        <div class="field">
-          <label>Fim</label>
-          <input type="time" name="janela_fim" id="fld-fim" value="22:00">
-        </div>
-      </div>
-
-      <div style="display:grid;grid-template-columns:repeat(auto-fit, minmax(200px, 1fr));gap:8px;font-size:0.82rem;padding:10px;background:var(--bg-input);border-radius:10px;border:1px solid var(--border);">
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="envio_automatico_whatsapp" id="fld-wa-auto" value="1" checked> Disparo automático WhatsApp</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="usar_gancho_ia" id="fld-ia" value="1" checked> ✨ Usar Gemini IA nas frases</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="limpar_titulo_ia" id="fld-limpar-tit" value="1" checked> Enxugar títulos poluídos</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="enviar_foto" id="fld-foto" value="1" checked> Enviar foto do produto</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="carimbar_marca_foto" id="fld-carimbo" value="1" checked> Carimbar marca na foto</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="aceita_shopee" id="fld-sh" value="1" checked> Aceita Shopee</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="aceita_mercado_livre" id="fld-ml" value="1" checked> Aceita Mercado Livre</label>
-        <label style="display:flex;align-items:center;gap:7px;"><input type="checkbox" name="operar_24h" id="fld-24h" value="1"> Operar 24 horas</label>
-      </div>
-
-      <button type="submit" class="btn btn-ok">💾 Salvar Configuração do Canal</button>
+        <p class="hub-help">Selecione Mercado Livre ou Amazon após confirmar o destino no programa de afiliados da loja.</p>
+        <label class="hub-choice">{{ form_grupo.publico }} {{ form_grupo.publico.label }}</label>
+        <details>
+          <summary>Opções de publicação</summary>
+          <label class="hub-choice">{{ form_grupo.alternar_lojas }} {{ form_grupo.alternar_lojas.label }}</label>
+          <label class="hub-choice">{{ form_grupo.enviar_foto }} {{ form_grupo.enviar_foto.label }}</label>
+        </details>
+      </fieldset>
+      <button class="btn btn-primary" type="submit">Salvar grupo</button>
     </form>
   </section>
 </div>
-
-<!-- Lista de Canais Configurados -->
-<section class="hub-card">
-  <div class="hub-card-header">
-    <h2 class="hub-card-title">📋 Canais Cadastrados</h2>
-  </div>
-
-  <div class="grid-3">
-    {% for item in canais_detalhe %}
-      {% with c=item.obj %}
-      <div style="padding:16px;border:1px solid var(--border);border-radius:14px;background:var(--bg-input);display:flex;flex-direction:column;gap:10px;">
-        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
-          <div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
-              {% if c.tipo == 'whatsapp' %}
-                <span class="badge badge-wa">💬 WhatsApp {% if c.envio_automatico_whatsapp %}Automático{% else %}Manual{% endif %}</span>
-              {% else %}
-                <span class="badge badge-tg">✈️ Telegram Automático</span>
-              {% endif %}
-              {% if c.usar_gancho_ia %}<span class="badge badge-ia">✨ Gemini IA</span>{% endif %}
-            </div>
-            <strong style="font-size:0.98rem;">{{ c.nome }}</strong>
-            <div style="font-size:0.78rem;color:var(--text-muted);word-break:break-all;">{{ c.identificador_externo|default:"Sem ID externo definido" }}</div>
-          </div>
-        </div>
-
-        <div style="font-size:0.8rem;color:var(--text-secondary);display:grid;gap:3px;">
-          <div>Template: <strong>{{ c.get_estilo_mensagem_display }}</strong></div>
-          <div>Ritmo: a cada <strong>{{ item.intervalo_min }} min</strong> · Hoje: <strong>{{ item.enviadas_hoje }}/{{ c.limite_diario }}</strong></div>
-          <div>Sub_id: <code>{{ c.sub_id_shopee }}</code> · Selo: <code>{{ c.marca_efetiva_foto }}</code></div>
-        </div>
-
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:8px;border-top:1px solid var(--border);">
-          <button
-            type="button"
-            class="btn btn-sm"
-            onclick='carregarCanalNoForm({
-              id: "{{ c.pk }}",
-              tipo: "{{ c.tipo }}",
-              nome: "{{ c.nome|escapejs }}",
-              ident: "{{ c.identificador_externo|escapejs }}",
-              subid: "{{ c.sub_id_padrao|escapejs }}",
-              estilo: "{{ c.estilo_mensagem }}",
-              marca: "{{ c.texto_marca_foto|escapejs }}",
-              intervalo: {{ c.intervalo_minimo_segundos }} / 60,
-              limite: {{ c.limite_diario }},
-              inicio: "{{ c.janela_inicio|time:"H:i" }}",
-              fim: "{{ c.janela_fim|time:"H:i" }}",
-              wa_auto: {{ c.envio_automatico_whatsapp|yesno:"true,false" }},
-              ia: {{ c.usar_gancho_ia|yesno:"true,false" }},
-              limpar_tit: {{ c.limpar_titulo_ia|yesno:"true,false" }},
-              foto: {{ c.enviar_foto|yesno:"true,false" }},
-              carimbo: {{ c.carimbar_marca_foto|yesno:"true,false" }},
-              sh: {{ c.aceita_shopee|yesno:"true,false" }},
-              ml: {{ c.aceita_mercado_livre|yesno:"true,false" }},
-              op24: {{ c.operar_24h|yesno:"true,false" }}
-            })'
-          >✏️ Editar</button>
-
-          {% if c.tipo == 'whatsapp' and c.identificador_externo and status_wa.connected %}
-            <button type="button" class="btn btn-sm btn-wa" onclick="testarEnvioGrupo('{{ c.identificador_externo|escapejs }}')">🧪 Testar</button>
-          {% endif %}
-
-          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
-            {% csrf_token %}
-            <input type="hidden" name="acao" value="alternar_pausa_canal">
-            <input type="hidden" name="canal_id" value="{{ c.pk }}">
-            <input type="hidden" name="next" value="{% url 'hub_canais' %}">
-            {% if c.pausado %}
-              <button type="submit" class="btn btn-sm btn-ok">▶ Retomar</button>
-            {% else %}
-              <button type="submit" class="btn btn-sm">⏸ Pausar</button>
-            {% endif %}
-          </form>
-        </div>
-      </div>
-      {% endwith %}
-    {% empty %}
-      <div style="color:var(--text-muted);">Nenhum canal cadastrado ainda.</div>
-    {% endfor %}
-  </div>
-</section>
+{% if canais_detalhe %}
+  <dialog class="hub-modal hub-confirm-dialog hub-confirm-dialog-wide" id="exclusao-grupo"
+          aria-labelledby="exclusao-grupo-titulo" data-perigo data-revisar="{{ request.GET.revisar_exclusao }}">
+    <span class="hub-confirm-icon">{% include 'catalogo/hub/icone.html' with nome='trash' only %}</span>
+    <h2 id="exclusao-grupo-titulo">Excluir grupo?</h2>
+    <p id="exclusao-grupo-aviso" class="hub-help" role="status" hidden></p>
+    <div id="exclusao-grupo-conteudo"></div>
+    <div class="hub-actions hub-confirm-actions" id="exclusao-grupo-carregando">
+      <button class="btn" type="button" data-cancelar-exclusao-grupo autofocus>Cancelar</button>
+    </div>
+  </dialog>
+{% endif %}
 {% endblock %}
-
-{% block extra_js %}
-<script>
-  function alternarCamposTipoCanal() {
-    const ehWa = document.getElementById("fld-tipo").value === "whatsapp";
-    document.getElementById("wrap-select-grupos-wa").style.display = ehWa ? "flex" : "none";
-    document.getElementById("fld-wa-auto").parentElement.style.display = ehWa ? "flex" : "none";
-  }
-
-  function preencherJidGrupo(sel) {
-    if (sel.value) {
-      document.getElementById("fld-ident").value = sel.value;
-      const nomeOpcao = sel.options[sel.selectedIndex].text.replace(/\s*\(\d+\s*membros\)$/, "");
-      const campoNome = document.getElementById("fld-nome");
-      if (!campoNome.value.trim()) {
-        campoNome.value = nomeOpcao;
-      }
-    }
-  }
-
-  function limparFormCanal() {
-    document.getElementById("form-canal-titulo").textContent = "➕ Novo Grupo / Canal de Divulgação";
-    document.getElementById("fld-canal-id").value = "";
-    document.getElementById("form-canal").reset();
-    alternarCamposTipoCanal();
-  }
-
-  function carregarCanalNoForm(d) {
-    document.getElementById("form-canal-titulo").textContent = `✏️ Editando: ${d.nome}`;
-    document.getElementById("fld-canal-id").value = d.id;
-    document.getElementById("fld-tipo").value = d.tipo;
-    document.getElementById("fld-nome").value = d.nome;
-    document.getElementById("fld-ident").value = d.ident;
-    document.getElementById("fld-subid").value = d.subid;
-    document.getElementById("fld-estilo").value = d.estilo;
-    document.getElementById("fld-marca").value = d.marca;
-    document.getElementById("fld-intervalo").value = Math.max(1, Math.round(d.intervalo));
-    document.getElementById("fld-limite").value = d.limite;
-    document.getElementById("fld-inicio").value = d.inicio;
-    document.getElementById("fld-fim").value = d.fim;
-    document.getElementById("fld-wa-auto").checked = d.wa_auto;
-    document.getElementById("fld-ia").checked = d.ia;
-    document.getElementById("fld-limpar-tit").checked = d.limpar_tit;
-    document.getElementById("fld-foto").checked = d.foto;
-    document.getElementById("fld-carimbo").checked = d.carimbo;
-    document.getElementById("fld-sh").checked = d.sh;
-    document.getElementById("fld-ml").checked = d.ml;
-    document.getElementById("fld-24h").checked = d.op24;
-    alternarCamposTipoCanal();
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  }
-
-  async function atualizarStatusWhatsApp(carregarGrupos = false) {
-    try {
-      const url = "{% url 'hub_api_whatsapp_status' %}" + (carregarGrupos ? "?incluir_grupos=1" : "");
-      const resp = await fetch(url);
-      const data = await resp.json();
-      if (!data.ok) return;
-      const wa = data.whatsapp || {};
-      const qrBox = document.getElementById("wa-qr-container");
-      const qrImg = document.getElementById("wa-qr-img");
-      const badge = document.getElementById("wa-badge-topo");
-
-      if (wa.connected) {
-        badge.className = "badge badge-wa";
-        badge.textContent = "● Conectado";
-        qrBox.style.display = "none";
-      } else if (wa.qr_data_url) {
-        badge.className = "badge badge-warn";
-        badge.textContent = "● Escaneie o QR Code";
-        qrImg.src = wa.qr_data_url;
-        qrBox.style.display = "block";
-      }
-
-      if (carregarGrupos && Array.isArray(data.grupos)) {
-        const sel = document.getElementById("fld-grupo-wa");
-        sel.innerHTML = `<option value="">-- Selecione um grupo (${data.grupos.length} encontrados) --</option>` +
-          data.grupos.map((g) => `<option value="${HubUI.escapeHtml(g.jid)}">${HubUI.escapeHtml(g.nome)} (${g.participantes} membros)</option>`).join("");
-        HubUI.toast(`${data.grupos.length} grupos carregados do seu WhatsApp!`);
-      }
-    } catch {}
-  }
-
-  async function acaoBridgeWhatsApp(acao) {
-    try {
-      await HubUI.postJson("{% url 'hub_api_whatsapp_acao' %}", { acao });
-      HubUI.toast(acao === "conectar" ? "Solicitando QR Code da ponte WhatsApp..." : "Sessão desconectada.");
-      setTimeout(() => window.location.reload(), 1100);
-    } catch (err) {
-      HubUI.toast(err.message, "erro");
-    }
-  }
-
-  async function testarEnvioGrupo(jid) {
-    try {
-      const res = await HubUI.postJson("{% url 'hub_api_whatsapp_acao' %}", { acao: "testar_envio", jid });
-      HubUI.toast(res.mensagem);
-    } catch (err) {
-      HubUI.toast(err.message, "erro");
-    }
-  }
-
-  {% if status_wa.bridge_online and not status_wa.connected %}
-  setInterval(() => atualizarStatusWhatsApp(false), 3500);
-  {% endif %}
-</script>
-{% endblock %}
+{% block extra_js %}<script src="{% static 'catalogo/hub/grupos.js' %}" defer></script>{% endblock %}

@@ -1,0 +1,6 @@
+<nav class="hub-tabs" aria-label="Opções de ofertas">
+  <a href="{% url 'hub_garimpo' %}?aba=shopee"{% if aba == 'shopee' %} class="active" aria-current="page"{% endif %}>Shopee</a>
+  <a href="{% url 'hub_garimpo' %}?aba=radar_ml"{% if aba == 'radar_ml' %} class="active" aria-current="page"{% endif %}>Mercado Livre</a>
+  <a href="{% url 'hub_garimpo' %}?aba=manual"{% if aba == 'manual' %} class="active" aria-current="page"{% endif %}>Adicionar pelo link</a>
+  <a href="{% url 'hub_cupons' %}"{% if request.resolver_match.url_name == 'hub_cupons' %} class="active" aria-current="page"{% endif %}>Cupons</a>
+</nav>

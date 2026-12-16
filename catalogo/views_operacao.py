@@ -37,11 +37,11 @@ from .models import (
     Publicacao,
     TipoCanal,
 )
+from .motor import enviar_publicacao_planejada
 from .servicos import (
     aprovar_publicacao,
     descartar_publicacao,
     encerrar_publicacao,
-    publicar_no_telegram,
 )
 
 
@@ -335,9 +335,9 @@ def acao_controle_mobile(request: HttpRequest) -> HttpResponse:
 
         elif acao == "voltar_revisao":
             pub = get_object_or_404(Publicacao, pk=request.POST.get("pub_id"))
-            if pub.estado == EstadoPublicacao.APROVADA and pub.envio_reservado_em is None:
-                pub.estado = EstadoPublicacao.EM_REVISAO
-                pub.save(update_fields=["estado"])
+            if Publicacao.objects.filter(
+                pk=pub.pk, estado=EstadoPublicacao.APROVADA, envio_reservado_em__isnull=True,
+            ).update(estado=EstadoPublicacao.EM_REVISAO, destino_aprovado=""):
                 messages.info(request, f"Oferta '{pub.oferta.titulo[:45]}' movida para revisão.")
             else:
                 messages.warning(request, "Esta publicação não pode voltar para revisão agora.")
@@ -351,14 +351,8 @@ def acao_controle_mobile(request: HttpRequest) -> HttpResponse:
             pub = get_object_or_404(Publicacao, pk=request.POST.get("pub_id"))
             if pub.canal.tipo != TipoCanal.TELEGRAM:
                 raise ValidationError("Disparo direto automático é exclusivo para canais Telegram.")
-            pub_env, saiu = publicar_no_telegram(pub)
-            if saiu:
-                messages.success(
-                    request,
-                    f"Enviada agora para {pub_env.canal.nome} (msg #{pub_env.id_mensagem_externa})!",
-                )
-            else:
-                messages.info(request, "Esta publicação já constava como enviada.")
+            resultado = enviar_publicacao_planejada(pub)
+            messages.success(request, resultado.detalhe)
 
         elif acao == "encerrar_pub":
             pub = get_object_or_404(Publicacao, pk=request.POST.get("pub_id"))
@@ -392,7 +386,7 @@ def capturar_controle_mobile(request: HttpRequest) -> HttpResponse:
         "categoria": request.POST.get("categoria", ""),
         "imagem_url": request.POST.get("imagem_url", ""),
         "url_afiliado": request.POST.get("url_afiliado", ""),
-        "aprovar_direto": request.POST.get("modo_fila", "aprovar") == "aprovar",
+        "aprovar_direto": request.POST.get("modo_fila", "revisao") == "aprovar",
     }
     if canais_marcados:
         dados["canais_ids"] = canais_marcados

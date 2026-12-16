@@ -1,5 +1,7 @@
 from django.contrib import admin
+from django.contrib.auth.views import LoginView, LogoutView
 from django.urls import path
+from django.urls import reverse_lazy
 from django.views.generic import RedirectView
 
 from catalogo import views_hub, views_operacao
@@ -13,10 +15,15 @@ urlpatterns = [
     path("", RedirectView.as_view(pattern_name="hub_dashboard", permanent=False)),
     # Achadinhos Hub — Central Principal do Afiliado
     path("hub/", views_hub.hub_dashboard, name="hub_dashboard"),
+    path("hub/entrar/", LoginView.as_view(template_name="catalogo/hub/login.html", next_page=reverse_lazy("hub_dashboard")), name="hub_login"),
+    path("hub/sair/", LogoutView.as_view(next_page=reverse_lazy("hub_login")), name="hub_logout"),
     path("hub/garimpo/", views_hub.hub_garimpo, name="hub_garimpo"),
     path("hub/fila/", views_hub.hub_fila, name="hub_fila"),
     path("hub/canais/", views_hub.hub_canais, name="hub_canais"),
+    path("hub/canais/<int:canal_id>/", views_hub.hub_canais, name="hub_editar_canal"),
     path("hub/automacao/", views_hub.hub_automacao, name="hub_automacao"),
+    path("hub/automacao/<int:busca_id>/", views_hub.hub_automacao, name="hub_editar_busca"),
+    path("hub/cupons/", views_hub.hub_cupons, name="hub_cupons"),
     path("hub/metricas/", views_hub.hub_metricas, name="hub_metricas"),
     path("hub/acao/", views_hub.hub_acao_post, name="hub_acao_post"),
     # Endpoints AJAX do Hub
@@ -27,6 +34,8 @@ urlpatterns = [
     path("hub/api/publicacao/<int:pub_id>/salvar-texto/", views_hub.hub_api_salvar_texto_pub, name="hub_api_salvar_texto_pub"),
     path("hub/api/whatsapp/status/", views_hub.hub_api_whatsapp_status, name="hub_api_whatsapp_status"),
     path("hub/api/whatsapp/acao/", views_hub.hub_api_whatsapp_acao, name="hub_api_whatsapp_acao"),
+    path("hub/api/telegram/", views_hub.hub_api_telegram, name="hub_api_telegram"),
+    path("hub/api/automacao/", views_hub.hub_api_automacao, name="hub_api_automacao"),
     # Painel Mobile Legado + Radar ML + API da Extensão Chrome
     path("controle/", views_operacao.painel_controle_mobile, name="painel_controle_mobile"),
     path("controle/acao/", views_operacao.acao_controle_mobile, name="acao_controle_mobile"),

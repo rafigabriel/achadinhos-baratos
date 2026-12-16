@@ -1,5 +1,7 @@
-"""Layout configurável por canal, copy de conversão via Gemini IA (com fallback) e carimbo @canal na foto."""
+"""Layout configurável por canal, copy de conversão via Gemini IA (com fallback)."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import hashlib
 from http.client import HTTPException
@@ -11,12 +13,43 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
+
+
+_SEM_IA = ContextVar("sem_ia_externa", default=False)
+
+
+@contextmanager
+def sem_ia_externa():
+    token = _SEM_IA.set(True)
+    try:
+        yield
+    finally:
+        _SEM_IA.reset(token)
 
 
 VARIAVEL_GEMINI_API_KEY = "ACHADINHOS_GEMINI_API_KEY"
 VARIAVEL_GEMINI_MODEL = "ACHADINHOS_GEMINI_MODEL"
 MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
+DESCONTO_FORTE_PERCENTUAL = 40
+EMOJIS_GANCHO = re.compile(r"[\u2600-\u27bf\ufe0f\u200d\U0001f1e6-\U0001f1ff\U0001f300-\U0001faff]+")
+GANCHO_NEUTRALIZADOR = "Um aliado para controlar odores no dia a dia"
+NEUTRALIZADOR_DE_ODORES = re.compile(r"\bneutraliza(?:dor(?:es)?|nte(?:s)?)\s+de\s+odor(?:es)?\b", re.IGNORECASE)
+MENCAO_A_PET = re.compile(r"\b(?:pets?|cães|cão|cachorr[oa]s?|gat[oa]s?|felinos?|caninos?)\b", re.IGNORECASE)
+PROMESSA_ABSOLUTA = re.compile(
+    r"\b(?:nunca mais|para sempre|de uma vez por todas|garantid[oa]s?|infal[ií]vel|"
+    r"zero (?:cheiro|odores?|riscos?|esforço)|sem (?:nenhum )?(?:risco|esforço)|"
+    r"(?:elimina|remove) (?:todo|toda|todos|todas|qualquer)|acaba com|diga adeus)\b",
+    re.IGNORECASE,
+)
+ORIENTACAO_GANCHO = (
+    "Use português do Brasil e descreva uma utilidade concreta sustentada pelo título do produto. "
+    "A categoria serve para orientar o tom, mas não comprova indicação de uso, público ou benefício. "
+    "Sem promessas absolutas, exageros, superlativos ou construções com dupla negação. "
+    "Se não houver um benefício claro, descreva o uso de forma simples. "
+    "Exemplo para um neutralizador de odores: 'Um aliado para controlar odores no dia a dia'. "
+    "Só mencione pets, locais de uso ou outras indicações específicas se constarem no título."
+)
 
 
 @dataclass(frozen=True)
@@ -32,7 +65,7 @@ GANCHOS_CAIXA_ALTA_POR_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...
         (
             "PRA ORGANIZAR A MALA É UMA BELEZA 🛍️",
             "SÓ QUEM VIAJA SABE A FALTA QUE ISSO FAZ 🧳✨",
-            "CABE O DOBRO DE ROUPA SEM SOFRIMENTO 🎒✨",
+            "UM ACHADO PRA ORGANIZAR SUAS COISAS 🧳",
         ),
     ),
     (
@@ -40,14 +73,14 @@ GANCHOS_CAIXA_ALTA_POR_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...
         (
             "PURA ELEGÂNCIA E VESTE SUPER BEM 👗✨",
             "LOOK LINDO PRA ARRASAR SEM GASTAR MUITO 👗💖",
-            "CAIMENTO IMPECÁVEL E CONFORTO O DIA TODO ✨🛍️",
+            "UMA IDEIA PRA VARIAR O LOOK DO DIA ✨",
         ),
     ),
     (
         ("tênis", "tenis", "corrida", "academia", "treino", "dry fit", "esporte", "camiseta"),
         (
             "CONFORTO TOTAL PRO TREINO E PRO DIA A DIA 👟🔥",
-            "LEVE, MACIO E COM PREÇO DE OPORTUNIDADE 🏃⚡",
+            "UM ACHADINHO PRA ROTINA DE TREINO 🏃",
         ),
     ),
     (
@@ -62,7 +95,7 @@ GANCHOS_CAIXA_ALTA_POR_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...
         ("organizador", "prateleira", "armário", "banheiro", "cesto", "cabide", "casa", "limpeza", "aspirador", "mop"),
         (
             "CASA ORGANIZADA É OUTRA VIDA 🏠✨",
-            "ADEUS BAGUNÇA COM ESSE ACHADINHO CERTEIRO 🧺✨",
+            "UMA IDEIA PRA ORGANIZAR A CASA 🧺",
             "PRATICIDADE QUE FAZ TODA A DIFERENÇA EM CASA 🏡🛍️",
         ),
     ),
@@ -84,8 +117,8 @@ GANCHOS_CAIXA_ALTA_POR_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...
     (
         ("segurança", "camera", "câmera", "fechadura", "alarme", "cadeado", "sensor"),
         (
-            "SEGURANÇA REFORÇADA PRA SUA CASA 🔒🏠",
-            "TRANQUILIDADE O DIA INTEIRO GASTANDO POUCO 🛡️✨",
+            "UM ACHADO PRA QUEM ESTÁ CUIDANDO DA CASA 🔒",
+            "UMA OPÇÃO PRA CONFERIR NO SEU PROJETO DE SEGURANÇA 🏠",
         ),
     ),
 )
@@ -216,7 +249,9 @@ def validar_url_imagem_segura(url: str) -> str:
 
 def gerar_gancho_deterministico(titulo: str, categoria: str, anuncio_id: str = "") -> str:
     """Seleciona de forma determinística uma abertura natural adequada ao tema da oferta."""
-    contexto = f"{categoria} {titulo}".lower()
+    if NEUTRALIZADOR_DE_ODORES.search(titulo or ""):
+        return GANCHO_NEUTRALIZADOR
+    contexto = titulo.lower()
     semente = f"{anuncio_id}:{titulo}:{categoria}".encode("utf-8")
     indice_hash = int.from_bytes(hashlib.sha256(semente).digest()[:4], "big")
 
@@ -226,15 +261,36 @@ def gerar_gancho_deterministico(titulo: str, categoria: str, anuncio_id: str = "
     return GANCHOS_GERAIS[indice_hash % len(GANCHOS_GERAIS)]
 
 
-def _sanitizar_gancho_ia(texto_bruto: str) -> str:
-    if not isinstance(texto_bruto, str):
+# O nicho da busca não é evidência de uma função ou característica do produto.
+_TEMAS_GANCHO = tuple(re.compile(p, re.I) for p in (
+    r"\b(?:caf[eé]s?|cafeteiras?|espresso|expresso|cappuccino)\b",
+    r"\b(?:fone[s]?|áudio|músicas?|ouvir|escutar|headphones?|som|ouvidos?)\b",
+    r"\b(?:roupas?|lavanderia|lavadora[s]?)\b",
+    r"\b(?:cozinha[r]?|panelas?|receitas?|refeições|alimentos?)\b",
+    r"\b(?:viagem|viajar|malas?|bagagem)\b",
+    r"\b(?:crianças?|bebês?|infantil)\b",
+    r"\b(?:impermeável|à prova d['’ ]água)\b",
+    r"\b(?:visão noturna|infravermelho)\b",
+))
+_MEDIDAS = re.compile(
+    r"\d+(?:[.,]\d+)?\s*(?:volts?|v|watts?|kw|w|mah|ml|litros?|l|kg|mg|g|cm|mm|m|gb|tb|unidades?|un|peças?)\b",
+    re.I,
+)
+
+
+def _especificacoes(texto):
+    return [re.sub(r"\s+", "", m.lower()).replace(",", ".") for m in _MEDIDAS.findall(texto)]
+
+
+def _sanitizar_gancho_ia(texto_bruto: str, titulo: str, *, limite_chars: int = 120) -> str:
+    if not isinstance(texto_bruto, str) or not texto_bruto.strip():
         return ""
     linha = texto_bruto.strip().splitlines()[0].strip().strip("\"'“”‘’")
     linha = re.sub(r"\s+", " ", linha)
     # Bloqueia qualquer tentativa da IA de inventar preços, porcentagens, URLs ou códigos de cupom.
     if (
         not linha
-        or len(linha) > 120
+        or len(linha) > limite_chars
         or len(linha) < 8
         or "http://" in linha.lower()
         or "https://" in linha.lower()
@@ -242,6 +298,9 @@ def _sanitizar_gancho_ia(texto_bruto: str) -> str:
         or "%" in linha
         or "cupom" in linha.lower()
         or re.search(r"\d{2,}", linha)
+        or PROMESSA_ABSOLUTA.search(linha)
+        or any(tema.search(linha) and not tema.search(titulo or "") for tema in _TEMAS_GANCHO)
+        or (MENCAO_A_PET.search(linha) and not MENCAO_A_PET.search(titulo or ""))
     ):
         return ""
     return linha
@@ -259,7 +318,7 @@ def gerar_gancho_oferta(
 ) -> str:
     """Gera o gancho criativo de 1 linha via Gemini API (se ativa) ou fallback determinístico."""
     fallback = gerar_gancho_deterministico(titulo, categoria, anuncio_id)
-    if not usar_ia:
+    if not usar_ia or _SEM_IA.get():
         return fallback
 
     chave = (os.environ.get(VARIAVEL_GEMINI_API_KEY, "") if api_key is None else api_key).strip()
@@ -274,7 +333,8 @@ def gerar_gancho_oferta(
         "Escreva APENAS UMA frase curta e natural em português do Brasil (máximo 75 caracteres) "
         "destacando o benefício prático deste produto para abrir uma oferta de grupo. "
         "REGRAS ESTRITAS: NÃO cite preços, NÃO cite descontos ou porcentagens, NÃO cite cupons, "
-        "NÃO use links, NÃO use aspas. Exemplo de tom: 'Mais segurança pra sua casa!'\n"
+        "NÃO use links nem aspas.\n"
+        f"{ORIENTACAO_GANCHO}\n"
         f"Categoria: {categoria}\n"
         f"Produto: {titulo}"
     )
@@ -304,7 +364,7 @@ def gerar_gancho_oferta(
         candidatos = dados.get("candidates") or []
         partes = (((candidatos[0] or {}).get("content") or {}).get("parts")) or []
         texto = str((partes[0] or {}).get("text") or "")
-        limpo = _sanitizar_gancho_ia(texto)
+        limpo = _sanitizar_gancho_ia(texto, titulo)
         return limpo or fallback
     except Exception:
         return fallback
@@ -356,45 +416,51 @@ def limpar_titulo_seo_deterministico(titulo: str, *, limite_chars: int = 92) -> 
 
     if len(resultado) > limite_chars:
         cortado = resultado[:limite_chars].rsplit(" ", 1)[0].strip(" -|•/,.")
-        resultado = cortado if len(cortado) >= 18 else resultado[:limite_chars].strip()
+        curto = cortado if len(cortado) >= 18 else resultado[:limite_chars].strip()
+        if re.findall(r"\d+", curto) == re.findall(r"\d+", resultado) and _especificacoes(curto) == _especificacoes(resultado):
+            resultado = curto
     return resultado
 
 
-def gerar_gancho_caixa_alta_deterministico(titulo: str, categoria: str, anuncio_id: str = "") -> str:
-    """Seleciona gancho magnético em CAIXA ALTA + emojis no estilo de grupos de WhatsApp."""
-    contexto = f"{categoria} {titulo}".lower()
+def _frase_gancho(gancho: str) -> str:
+    frase = " ".join(EMOJIS_GANCHO.sub("", gancho).split())
+    if frase.isupper():
+        frase = frase.lower()
+    return frase[:1].upper() + frase[1:]
+
+
+def formatar_gancho_publicacao(gancho: str, *, identidade: str, desconto_pct: int | None, negrito: bool = False) -> str:
+    frase = _frase_gancho(gancho)
+    if not frase:
+        return ""
+    if desconto_pct is not None and desconto_pct >= DESCONTO_FORTE_PERCENTUAL:
+        destaque = frase.upper()
+        return f"🔥 *{destaque}*" if negrito else f"🔥 {destaque}"
+
+    estilo = hashlib.sha256(identidade.encode("utf-8")).digest()[0] % 4
+    if estilo == 3:
+        return f"{frase.upper()} ✨"
+    if estilo == 2:
+        return f"{frase} 🛍️"
+    return frase
+
+
+def _gerar_gancho_conversao_deterministico(titulo: str, categoria: str, anuncio_id: str = "") -> str:
+    """Seleciona uma abertura compatível com o produto."""
+    if NEUTRALIZADOR_DE_ODORES.search(titulo or ""):
+        return GANCHO_NEUTRALIZADOR
+    contexto = titulo.lower()
     semente = f"caps:{anuncio_id}:{titulo}:{categoria}".encode("utf-8")
     indice_hash = int.from_bytes(hashlib.sha256(semente).digest()[:4], "big")
 
     for chaves, opcoes in GANCHOS_CAIXA_ALTA_POR_CHAVE:
         if any(chave in contexto for chave in chaves):
-            return opcoes[indice_hash % len(opcoes)]
-    return GANCHOS_CAIXA_ALTA_GERAIS[indice_hash % len(GANCHOS_CAIXA_ALTA_GERAIS)]
-
-
-def _sanitizar_gancho_caixa_alta_ia(texto_bruto: str) -> str:
-    if not isinstance(texto_bruto, str):
-        return ""
-    linha = texto_bruto.strip().splitlines()[0].strip().strip("\"'“”‘’")
-    linha = re.sub(r"\s+", " ", linha)
-    baixo = linha.lower()
-    if (
-        not linha
-        or len(linha) > 105
-        or len(linha) < 8
-        or "http://" in baixo
-        or "https://" in baixo
-        or "r$" in baixo
-        or "%" in linha
-        or "cupom" in baixo
-        or re.search(r"\d{2,}", linha)
-    ):
-        return ""
-    return linha.upper()
+            return _frase_gancho(opcoes[indice_hash % len(opcoes)])
+    return _frase_gancho(GANCHOS_CAIXA_ALTA_GERAIS[indice_hash % len(GANCHOS_CAIXA_ALTA_GERAIS)])
 
 
 def _sanitizar_titulo_limpo_ia(titulo_ia: str, titulo_original: str) -> str:
-    if not isinstance(titulo_ia, str):
+    if not isinstance(titulo_ia, str) or not titulo_ia.strip():
         return ""
     linha = titulo_ia.strip().splitlines()[0].strip().strip("\"'“”‘’")
     linha = re.sub(r"\s+", " ", linha)
@@ -410,10 +476,16 @@ def _sanitizar_titulo_limpo_ia(titulo_ia: str, titulo_original: str) -> str:
         or "cupom" in baixo
     ):
         return ""
-    # Impede a IA de inventar qualquer número (unidades, ml, voltagem, tamanho) ausente do anúncio real.
-    numeros_orig = set(re.findall(r"\d+", titulo_original or ""))
-    numeros_ia = set(re.findall(r"\d+", linha))
-    if not numeros_ia.issubset(numeros_orig):
+    original = titulo_original or ""
+    if re.findall(r"\d+", linha) != re.findall(r"\d+", original) or _especificacoes(linha) != _especificacoes(original):
+        return ""
+    # O título pode ser enxugado, mas não introduzir outro produto ou modelo.
+    def palavras(texto):
+        return [p.removesuffix("s") for p in re.findall(r"[^\W\d_]+", texto.casefold()) if len(p) > 2]
+
+    base = palavras(limpar_titulo_seo_deterministico(original, limite_chars=300))
+    proposta = palavras(linha)
+    if not base or not proposta or base[0] not in proposta or not set(proposta).issubset(base):
         return ""
     return linha
 
@@ -446,11 +518,11 @@ def gerar_copy_conversao_oferta(
     modelo: str | None = None,
     cliente_http=None,
 ) -> CopyConversao:
-    """Gera gancho em CAIXA ALTA + título enxuto via Gemini 2.5 Flash (com fallback determinístico seguro)."""
-    gancho_fb = gerar_gancho_caixa_alta_deterministico(titulo, categoria, anuncio_id)
+    """Gera o texto do gancho e um título enxuto antes da formatação da publicação."""
+    gancho_fb = _gerar_gancho_conversao_deterministico(titulo, categoria, anuncio_id)
     titulo_fb = limpar_titulo_seo_deterministico(titulo) if limpar_titulo else (titulo or "").strip()
 
-    if not usar_ia:
+    if not usar_ia or _SEM_IA.get():
         return CopyConversao(gancho=gancho_fb, titulo_limpo=titulo_fb, usou_ia=False)
 
     chave = (os.environ.get(VARIAVEL_GEMINI_API_KEY, "") if api_key is None else api_key).strip()
@@ -465,9 +537,8 @@ def gerar_copy_conversao_oferta(
         "Você é redator especialista em grupos brasileiros de achadinhos e promoções no WhatsApp.\n"
         "Retorne APENAS um objeto JSON válido com as chaves \"gancho\" e \"titulo_limpo\".\n"
         "Regras para \"gancho\":\n"
-        "- Uma frase curta e magnética (22 a 65 caracteres) TODA EM MAIÚSCULAS com 1 ou 2 emojis que combinem com o produto.\n"
-        "- Tom brasileiro conversacional de grupo de ofertas destacando utilidade, desejo ou benefício prático.\n"
-        "- Exemplos do estilo desejado: \"PRA ORGANIZAR A MALA É UMA BELEZA 🛍️\", \"CONJUNTO PLUS COLETE E SHORT 👗✨ PURA ELEGÂNCIA\".\n"
+        "- Escreva como uma frase normal, com 22 a 65 caracteres, sem emojis nem Markdown.\n"
+        f"- {ORIENTACAO_GANCHO}\n"
         "- PROIBIDO citar preços, R$, descontos, porcentagens (%), cupons, lojas ou links.\n"
         "Regras para \"titulo_limpo\":\n"
         "- Nome enxuto e legível do produto (máximo 82 caracteres), removendo spam de palavras repetidas de SEO.\n"
@@ -509,16 +580,11 @@ def gerar_copy_conversao_oferta(
         texto_ia = "".join(str((p or {}).get("text") or "") for p in partes if isinstance(p, dict))
         parsed = _extrair_json_ia(texto_ia)
         if not parsed:
-            gancho_avulso = _sanitizar_gancho_caixa_alta_ia(texto_ia)
-            return CopyConversao(
-                gancho=gancho_avulso or gancho_fb,
-                titulo_limpo=titulo_fb,
-                usou_ia=bool(gancho_avulso),
-            )
+            return CopyConversao(gancho=gancho_fb, titulo_limpo=titulo_fb)
 
-        gancho_ok = _sanitizar_gancho_caixa_alta_ia(str(parsed.get("gancho") or ""))
+        gancho_ok = _frase_gancho(_sanitizar_gancho_ia(parsed.get("gancho"), titulo, limite_chars=105))
         titulo_ok = (
-            _sanitizar_titulo_limpo_ia(str(parsed.get("titulo_limpo") or ""), titulo)
+            _sanitizar_titulo_limpo_ia(parsed.get("titulo_limpo"), titulo)
             if limpar_titulo
             else (titulo or "").strip()
         )
@@ -531,32 +597,12 @@ def gerar_copy_conversao_oferta(
         return CopyConversao(gancho=gancho_fb, titulo_limpo=titulo_fb, usou_ia=False)
 
 
-def _carregar_fonte_selo(tamanho: int):
-    caminhos = (
-        "C:/Windows/Fonts/segoeuib.ttf",
-        "C:/Windows/Fonts/arialbd.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-    )
-    for caminho in caminhos:
-        if os.path.exists(caminho):
-            try:
-                return ImageFont.truetype(caminho, size=tamanho)
-            except OSError:
-                continue
-    try:
-        return ImageFont.load_default(size=tamanho)
-    except TypeError:
-        return ImageFont.load_default()
-
-
-def carimbar_imagem_canal(
+def normalizar_imagem_oferta(
     imagem_bytes: bytes,
     *,
-    marca: str = "",
-    aplicar_carimbo: bool = True,
     lado_maximo: int = 1080,
 ) -> bytes:
-    """Normaliza a imagem para JPEG RGB limpo e aplica selo discreto @canal no canto superior direito."""
+    """Normaliza a imagem da oferta para JPEG RGB."""
     if not imagem_bytes or len(imagem_bytes) > 8_000_000:
         raise ErroMidiaOferta("Arquivo de imagem vazio ou acima de 8 MB.")
 
@@ -580,45 +626,6 @@ def carimbar_imagem_canal(
     if max(base.size) > lado_maximo:
         base.thumbnail((lado_maximo, lado_maximo), Image.Resampling.LANCZOS)
 
-    texto_marca = (marca or "").strip()[:60]
-    if aplicar_carimbo and texto_marca:
-        camada = base.convert("RGBA")
-        sobreposicao = Image.new("RGBA", camada.size, (0, 0, 0, 0))
-        desenho = ImageDraw.Draw(sobreposicao)
-
-        ref_dim = max(320, min(camada.size))
-        tam_fonte = max(16, min(38, int(ref_dim * 0.042)))
-        fonte = _carregar_fonte_selo(tam_fonte)
-
-        bbox = desenho.textbbox((0, 0), texto_marca, font=fonte)
-        larg_txt = max(1, bbox[2] - bbox[0])
-        alt_txt = max(1, bbox[3] - bbox[1])
-
-        pad_x = max(12, int(tam_fonte * 0.6))
-        pad_y = max(7, int(tam_fonte * 0.35))
-        margem = max(12, int(ref_dim * 0.028))
-
-        larg_caixa = larg_txt + pad_x * 2
-        alt_caixa = alt_txt + pad_y * 2
-        x1 = max(margem, camada.size[0] - larg_caixa - margem)
-        y1 = margem
-        x2 = min(camada.size[0] - 4, x1 + larg_caixa)
-        y2 = min(camada.size[1] - 4, y1 + alt_caixa)
-        raio = max(8, alt_caixa // 2)
-
-        desenho.rounded_rectangle(
-            (x1, y1, x2, y2),
-            radius=raio,
-            fill=(17, 24, 39, 205),
-            outline=(250, 204, 21, 235),
-            width=2,
-        )
-        tx = x1 + pad_x - bbox[0]
-        ty = y1 + pad_y - bbox[1]
-        desenho.text((tx, ty), texto_marca, font=fonte, fill=(255, 255, 255, 255))
-
-        base = Image.alpha_composite(camada, sobreposicao).convert("RGB")
-
     saida = io.BytesIO()
     base.save(saida, format="JPEG", quality=88, optimize=True)
     return saida.getvalue()
@@ -627,12 +634,10 @@ def carimbar_imagem_canal(
 def baixar_e_preparar_foto_oferta(
     imagem_url: str,
     *,
-    marca: str = "",
-    aplicar_carimbo: bool = True,
     cliente_http=None,
     timeout: int = 10,
 ) -> bytes:
-    """Baixa a foto HTTPS de domínio autorizado da loja e devolve o JPEG carimbado em memória."""
+    """Baixa a foto HTTPS de domínio autorizado da loja e devolve o JPEG em memória."""
     url_segura = validar_url_imagem_segura(imagem_url)
     if not url_segura:
         raise ErroMidiaOferta("A oferta não possui URL HTTPS de imagem em domínio oficial suportado.")
@@ -655,4 +660,4 @@ def baixar_e_preparar_foto_oferta(
     if len(bruto) > 5_000_000:
         raise ErroMidiaOferta("A imagem remota excedeu o limite de 5 MB.")
 
-    return carimbar_imagem_canal(bruto, marca=marca, aplicar_carimbo=aplicar_carimbo)
+    return normalizar_imagem_oferta(bruto)

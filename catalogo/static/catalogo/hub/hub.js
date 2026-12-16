@@ -14,6 +14,7 @@ const HubUI = (() => {
       stack = document.createElement("div");
       stack.id = "hub-toast-stack";
       stack.className = "toast-stack";
+      stack.setAttribute("aria-live", "polite");
       document.body.appendChild(stack);
     }
     const el = document.createElement("div");
@@ -41,6 +42,43 @@ const HubUI = (() => {
     return json;
   }
 
+  function confirmar({ titulo, mensagem, rotulo = "Confirmar", perigosa = false }) {
+    const dialogo = document.getElementById("hub-confirmacao");
+    if (!dialogo || dialogo.open) return Promise.resolve(false);
+
+    dialogo.querySelector("h2").textContent = titulo;
+    dialogo.querySelector("p").textContent = mensagem;
+    dialogo.toggleAttribute("data-perigo", perigosa);
+    dialogo.querySelector('[data-icone-confirmacao="normal"]').hidden = perigosa;
+    dialogo.querySelector('[data-icone-confirmacao="perigo"]').hidden = !perigosa;
+    const botao = dialogo.querySelector('[value="confirmar"]');
+    botao.textContent = rotulo;
+    botao.classList.toggle("btn-danger", perigosa);
+    botao.classList.toggle("btn-primary", !perigosa);
+    dialogo.returnValue = "cancelar";
+    return new Promise((resolver) => {
+      dialogo.addEventListener("close", () => resolver(dialogo.returnValue === "confirmar"), { once: true });
+      dialogo.showModal();
+    });
+  }
+
+  document.addEventListener("click", (event) => {
+    event.target.closest("button[data-abrir-confirmacao]")?.form?.requestSubmit();
+  });
+
+  document.addEventListener("submit", async (event) => {
+    const formulario = event.target;
+    const { confirmarTitulo, confirmarMensagem, confirmarRotulo, confirmarPerigo } = formulario.dataset;
+    if (event.defaultPrevented || !confirmarTitulo) return;
+    event.preventDefault();
+    if (await confirmar({
+      titulo: confirmarTitulo, mensagem: confirmarMensagem, rotulo: confirmarRotulo,
+      perigosa: confirmarPerigo !== undefined,
+    })) {
+      HTMLFormElement.prototype.submit.call(formulario);
+    }
+  });
+
   function escapeHtml(str) {
     return String(str || "")
       .replace(/&/g, "&amp;")
@@ -50,27 +88,33 @@ const HubUI = (() => {
   }
 
   function formatarMarkdownWhatsApp(textoBruto) {
-    let html = escapeHtml(textoBruto || "");
-    // Links clicáveis
-    html = html.replace(
-      /(https?:\/\/[^\s<]+)/g,
-      '<a href="$1" target="_blank" rel="noopener">$1</a>'
-    );
-    // *negrito*
-    html = html.replace(/\*([^*\n]+)\*/g, "<strong>$1</strong>");
-    // ~riscado~
-    html = html.replace(/~([^~\n]+)~/g, "<s>$1</s>");
-    // De: R$ XX,XX sem til (ex.: canais Telegram) também exibe riscado visualmente na prévia
-    html = html.replace(/\bDe:\s*(R\$\s*\d[\d.,]*)/g, "De: <s>$1</s>");
-    // _itálico_
-    html = html.replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?])/g, "$1<em>$2</em>");
-    return html;
+    return String(textoBruto || "").split(/(https?:\/\/[^\s<>"']+)/g).map((parte, indice) => {
+      if (indice % 2) {
+        try {
+          const url = new URL(parte);
+          if (url.protocol === "http:" || url.protocol === "https:") {
+            return `<a href="${escapeHtml(url.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(parte)}</a>`;
+          }
+        } catch {}
+        return escapeHtml(parte);
+      }
+      return escapeHtml(parte)
+        .replace(/\*([^*\n]+)\*/g, "<strong>$1</strong>")
+        .replace(/~([^~\n]+)~/g, "<s>$1</s>")
+        .replace(/\bDe:\s*(R\$\s*\d[\d.,]*)/g, "De: <s>$1</s>")
+        .replace(/(^|\s)_([^_\n]+)_(?=\s|$|[.,!?])/g, "$1<em>$2</em>");
+    }).join("");
+  }
+
+  function aplicarTema(tema) {
+    document.documentElement.dataset.theme = tema;
+    document.querySelector("[data-theme-toggle]")?.setAttribute("aria-pressed", String(tema === "dark"));
   }
 
   function alternarTema() {
-    const atual = document.documentElement.getAttribute("data-theme") || "dark";
+    const atual = document.documentElement.dataset.theme;
     const novo = atual === "light" ? "dark" : "light";
-    document.documentElement.setAttribute("data-theme", novo);
+    aplicarTema(novo);
     try {
       localStorage.setItem("achadinhos_hub_theme", novo);
     } catch {}
@@ -80,19 +124,26 @@ const HubUI = (() => {
     try {
       const salvo = localStorage.getItem("achadinhos_hub_theme");
       if (salvo === "light" || salvo === "dark") {
-        document.documentElement.setAttribute("data-theme", salvo);
+        aplicarTema(salvo);
       }
     } catch {}
   }
 
   inicializarTema();
+  document.addEventListener("DOMContentLoaded", () => {
+    aplicarTema(document.documentElement.dataset.theme);
+    document.querySelector("[data-theme-toggle]")?.addEventListener("click", alternarTema);
+  });
+  window.addEventListener("storage", (event) => {
+    if (event.key === "achadinhos_hub_theme" && ["light", "dark"].includes(event.newValue)) aplicarTema(event.newValue);
+  });
 
   return {
     getCsrfToken,
     toast,
     postJson,
+    confirmar,
     escapeHtml,
     formatarMarkdownWhatsApp,
-    alternarTema,
   };
 })();

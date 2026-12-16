@@ -379,10 +379,19 @@
 
           <div class="form-row-2">
             <label class="fld">
+              Grupo de destino
+              <select name="canais_ids" required>
+                <option value="">Escolha o grupo</option>
+                {% for item in canais_cards %}
+                  <option value="{{ item.obj.pk }}">{{ item.obj.nome }}{% if item.obj.pausado %} (pausado){% endif %}</option>
+                {% endfor %}
+              </select>
+            </label>
+            <label class="fld">
               Destino na fila
               <select name="modo_fila">
-                <option value="aprovar">Aprovar direto p/ envio</option>
                 <option value="revisao">Deixar em revisão</option>
+                <option value="aprovar">Aprovar direto p/ envio</option>
               </select>
             </label>
             <div style="display:flex;align-items:flex-end;">

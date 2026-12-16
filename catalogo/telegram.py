@@ -137,6 +137,41 @@ def identificar_bot_telegram(*, token: str, cliente_http=None) -> str:
     return usuario
 
 
+def verificar_destino_telegram(destino: str, *, token: str, cliente_http=None) -> dict:
+    """Resolve o nome e verifica as permissões do bot no grupo ou canal."""
+    if not token:
+        raise ErroTelegramDefinitivo("O Telegram ainda não está conectado ao Hub.")
+    bot = _requisitar_api_telegram("getMe", {}, token=token, cliente_http=cliente_http)["result"]
+    chat = _requisitar_api_telegram("getChat", {"chat_id": destino}, token=token, cliente_http=cliente_http)["result"]
+    if chat.get("type") not in {"group", "supergroup", "channel"}:
+        raise ErroTelegramDefinitivo("Escolha um grupo ou canal do Telegram.")
+    membro = _requisitar_api_telegram(
+        "getChatMember", {"chat_id": chat["id"], "user_id": bot["id"]},
+        token=token, cliente_http=cliente_http,
+    )["result"]
+    estado = membro.get("status")
+    if chat["type"] == "channel":
+        permitido = estado == "creator" or (estado == "administrator" and membro.get("can_post_messages"))
+    else:
+        permitido = estado in {"creator", "administrator"} or (
+            estado == "member" and chat.get("permissions", {}).get("can_send_messages", True)
+        ) or (estado == "restricted" and membro.get("is_member") and membro.get("can_send_messages"))
+    if not permitido:
+        raise ErroTelegramDefinitivo("Permita que o bot publique nesse grupo ou canal e tente novamente.")
+    return {"id": str(chat["id"]), "nome": chat["title"], "publico": bool(chat.get("username"))}
+
+
+def localizar_grupo_telegram(comando: str, *, token: str, cliente_http=None) -> dict | None:
+    atualizacoes = _requisitar_api_telegram(
+        "getUpdates", {"timeout": 0}, token=token, cliente_http=cliente_http,
+    )["result"]
+    for item in atualizacoes:
+        mensagem = item.get("message") or item.get("channel_post") or {}
+        if mensagem.get("text", "").strip() == comando and mensagem.get("chat", {}).get("id"):
+            return verificar_destino_telegram(str(mensagem["chat"]["id"]), token=token, cliente_http=cliente_http)
+    return None
+
+
 def enviar_mensagem_telegram(
     *,
     chat_id: str,

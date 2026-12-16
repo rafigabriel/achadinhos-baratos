@@ -1,0 +1,8 @@
+{% extends 'catalogo/hub/base_hub.html' %}
+{% block title %}Excluir grupo{% endblock %}
+{% block page_title %}Excluir grupo{% endblock %}
+{% block content %}
+<section class="hub-card hub-stack group-delete-card" aria-label="{{ grupo.nome }}">
+  {% include 'catalogo/hub/exclusao_grupo_conteudo.html' %}
+</section>
+{% endblock %}

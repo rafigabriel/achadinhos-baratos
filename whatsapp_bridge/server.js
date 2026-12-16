@@ -4,12 +4,13 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import makeWASocket, {
-  DisconnectReason,
+  areJidsSameUser,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
 } from "@whiskeysockets/baileys";
 import pino from "pino";
 import QRCode from "qrcode";
+import { temPareamento, tratarQueda } from "./reconexao.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -46,12 +47,18 @@ const BRIDGE_TOKEN = (process.env.ACHADINHOS_WHATSAPP_TOKEN || "").trim();
 const logger = pino({ level: "silent" });
 
 let sock = null;
-let estadoConexao = "disconnected"; // disconnected | connecting | qr_ready | connected
+let estadoConexao = "needs_pairing";
 let qrDataUrl = "";
 let usuarioConectado = null;
 let ultimoErro = "";
 let atualizadoEm = new Date().toISOString();
 let inicializando = false;
+let fechando = false;
+let geracaoSessao = 0;
+let timerReconexao = null;
+let tentativas = 0;
+let gravacaoCredenciais = Promise.resolve();
+let versaoBaileys;
 
 function atualizarEstado(novoEstado, erro = "") {
   estadoConexao = novoEstado;
@@ -65,28 +72,74 @@ function atrasoHumanoMs(min = 1200, max = 2300) {
 }
 
 function limparSessaoDisco() {
-  if (fs.existsSync(SESSION_DIR)) {
-    fs.rmSync(SESSION_DIR, { recursive: true, force: true });
+  if (!fs.existsSync(SESSION_DIR)) return;
+  for (const arquivo of fs.readdirSync(SESSION_DIR, { withFileTypes: true })) {
+    if (arquivo.isFile() && arquivo.name.endsWith(".json")) {
+      fs.unlinkSync(path.join(SESSION_DIR, arquivo.name));
+    }
   }
 }
 
-async function iniciarSocketWhatsApp() {
-  if (inicializando) return;
-  inicializando = true;
+async function encerrarSessao(mensagem, revogar = false) {
+  if (fechando) return;
+  fechando = true;
+  cancelarReconexao();
+  tentativas = 0;
+  geracaoSessao++;
+  inicializando = false;
+  const anterior = sock;
+  sock = null;
+  qrDataUrl = "";
+  usuarioConectado = null;
+  atualizarEstado("needs_pairing", mensagem);
   try {
+    if (revogar && anterior) await anterior.logout().catch(() => {});
+    await gravacaoCredenciais;
+    limparSessaoDisco();
+  } finally {
+    fechando = false;
+  }
+}
+
+function cancelarReconexao() {
+  clearTimeout(timerReconexao);
+  timerReconexao = null;
+}
+
+function aplicarQueda(queda) {
+  atualizarEstado(queda.estado, queda.mensagem);
+  if (queda.espera === undefined || timerReconexao !== null || fechando) return;
+  tentativas++;
+  timerReconexao = setTimeout(() => {
+    timerReconexao = null;
+    iniciarSocketWhatsApp({ somentePareada: true }).catch(() => {});
+  }, queda.espera);
+}
+
+async function iniciarSocketWhatsApp({ somentePareada = false } = {}) {
+  if (inicializando || sock || fechando) return;
+  cancelarReconexao();
+  const geracao = geracaoSessao;
+  inicializando = true;
+  let pareada = somentePareada;
+  if (estadoConexao !== "reconnecting") atualizarEstado("connecting");
+  try {
+    await gravacaoCredenciais;
+    if (geracao !== geracaoSessao) return;
     fs.mkdirSync(SESSION_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(SESSION_DIR);
-    let version = [2, 3000, 1017531287];
-    try {
-      const latest = await fetchLatestBaileysVersion();
-      if (latest && latest.version) version = latest.version;
-    } catch {
-      // Mantém versão fallback estável caso esteja sem internet no boot
+    pareada = temPareamento(state.creds);
+    if (geracao !== geracaoSessao) return;
+    if (somentePareada && !pareada) {
+      atualizarEstado("needs_pairing", "Clique em Conectar WhatsApp para vincular o aparelho.");
+      return;
     }
 
-    atualizarEstado("connecting");
+    versaoBaileys ??= fetchLatestBaileysVersion().catch(() => null);
+    const versao = await versaoBaileys;
+    if (geracao !== geracaoSessao) return;
     const instancia = makeWASocket({
-      version,
+      ...(versao?.version ? { version: versao.version } : {}),
       logger,
       auth: state,
       printQRInTerminal: false,
@@ -95,21 +148,21 @@ async function iniciarSocketWhatsApp() {
       markOnlineOnConnect: false,
     });
     sock = instancia;
+    let qrMaisRecente;
 
-    instancia.ev.on("creds.update", saveCreds);
+    instancia.ev.on("creds.update", () => {
+      if (sock !== instancia || geracao !== geracaoSessao) return;
+      gravacaoCredenciais = gravacaoCredenciais.then(saveCreds).catch(() => {
+        console.error("[Achadinhos WhatsApp Bridge] Não foi possível salvar o pareamento.");
+      });
+    });
 
     instancia.ev.on("connection.update", async (update) => {
+      if (sock !== instancia || geracao !== geracaoSessao) return;
       const { connection, lastDisconnect, qr } = update;
-      if (qr) {
-        try {
-          qrDataUrl = await QRCode.toDataURL(qr, { margin: 1, width: 280 });
-          atualizarEstado("qr_ready");
-        } catch (err) {
-          atualizarEstado("disconnected", "Falha ao renderizar QR Code.");
-        }
-      }
-
       if (connection === "open") {
+        cancelarReconexao();
+        tentativas = 0;
         qrDataUrl = "";
         const user = instancia.user || {};
         usuarioConectado = {
@@ -117,30 +170,61 @@ async function iniciarSocketWhatsApp() {
           nome: user.name || user.verifiedName || "WhatsApp Conectado",
         };
         atualizarEstado("connected");
+        console.log("[Achadinhos WhatsApp Bridge] WhatsApp conectado.");
+        return;
       }
 
       if (connection === "close") {
         const codigo = lastDisconnect?.error?.output?.statusCode;
-        const deslogado = codigo === DisconnectReason.loggedOut;
         sock = null;
         usuarioConectado = null;
         qrDataUrl = "";
-        if (deslogado) {
-          limparSessaoDisco();
-          atualizarEstado("disconnected", "Sessão desconectada pelo aparelho.");
+        const queda = tratarQueda(codigo, temPareamento(state.creds), tentativas);
+        if (queda.limpar) {
+          await encerrarSessao(queda.mensagem).catch(() => {
+            console.error("[Achadinhos WhatsApp Bridge] Não foi possível remover o vínculo encerrado.");
+          });
         } else {
-          atualizarEstado("connecting", "Reconectando automaticamente...");
-          setTimeout(() => {
-            iniciarSocketWhatsApp().catch(() => {});
-          }, 3500);
+          aplicarQueda(queda);
+        }
+        console.log("[Achadinhos WhatsApp Bridge] Conexão encerrada.", codigo ?? "sem código", estadoConexao);
+        return;
+      }
+
+      if (qr) {
+        qrMaisRecente = qr;
+        try {
+          const imagem = await QRCode.toDataURL(qr, { margin: 1, width: 280 });
+          if (sock !== instancia || estadoConexao === "connected" || qrMaisRecente !== qr) return;
+          qrDataUrl = imagem;
+          atualizarEstado("qr_ready");
+        } catch {
+          if (sock === instancia && estadoConexao !== "connected") {
+            atualizarEstado("connecting", "Falha ao exibir o QR Code. Aguardando um novo código.");
+          }
         }
       }
     });
-  } catch (err) {
-    atualizarEstado("disconnected", String(err?.message || err));
+  } catch {
+    if (geracao !== geracaoSessao) return;
+    if (pareada) aplicarQueda(tratarQueda(undefined, true, tentativas));
+    else atualizarEstado("disconnected", "Não foi possível iniciar o WhatsApp. Tente novamente.");
   } finally {
-    inicializando = false;
+    if (geracao === geracaoSessao) inicializando = false;
   }
+}
+
+function statusConexao() {
+  return {
+    ok: true,
+    bridge_online: true,
+    state: estadoConexao,
+    connected: estadoConexao === "connected",
+    me: usuarioConectado,
+    qr_data_url: estadoConexao === "qr_ready" ? qrDataUrl : "",
+    last_error: ultimoErro,
+    updated_at: atualizadoEm,
+  };
 }
 
 function autenticado(req) {
@@ -212,40 +296,27 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (req.method === "GET" && rota === "/status") {
-      return responderJson(res, 200, {
-        ok: true,
-        state: estadoConexao,
-        connected: estadoConexao === "connected",
-        me: usuarioConectado,
-        qr_data_url: estadoConexao === "qr_ready" ? qrDataUrl : "",
-        last_error: ultimoErro,
-        updated_at: atualizadoEm,
-      });
+      return responderJson(res, 200, statusConexao());
     }
 
     if (req.method === "POST" && rota === "/connect") {
-      if (!sock || estadoConexao === "disconnected") {
+      if (!sock) {
         iniciarSocketWhatsApp().catch(() => {});
       }
-      return responderJson(res, 200, {
-        ok: true,
-        state: estadoConexao,
-        qr_data_url: qrDataUrl,
-      });
+      // Aguarda até ~4.5s para já devolver o QR Code pronto no primeiro clique
+      const limite = Date.now() + 4500;
+      while (
+        Date.now() < limite &&
+        ["connecting", "reconnecting"].includes(estadoConexao)
+      ) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return responderJson(res, 200, statusConexao());
     }
 
     if (req.method === "POST" && rota === "/logout") {
-      try {
-        if (sock) await sock.logout();
-      } catch {
-        // Ignora erro se já desconectado
-      }
-      sock = null;
-      usuarioConectado = null;
-      qrDataUrl = "";
-      limparSessaoDisco();
-      atualizarEstado("disconnected");
-      return responderJson(res, 200, { ok: true, state: "disconnected" });
+      await encerrarSessao("Reconecte pelo QR Code quando quiser vincular outro aparelho.", true);
+      return responderJson(res, 200, statusConexao());
     }
 
     if (req.method === "GET" && rota === "/chats") {
@@ -257,13 +328,20 @@ const server = http.createServer(async (req, res) => {
         });
       }
       const gruposMap = await sock.groupFetchAllParticipating();
-      const grupos = Object.values(gruposMap || {}).map((g) => ({
-        jid: g.id,
-        nome: g.subject || g.id,
-        tipo: "grupo",
-        participantes: Array.isArray(g.participants) ? g.participants.length : 0,
-        somente_admin: Boolean(g.announce),
-      }));
+      const identidades = [sock.user?.id, sock.user?.lid].filter(Boolean);
+      const grupos = Object.values(gruposMap || {}).map((g) => {
+        const participantes = g.participants || [];
+        const remetente = participantes.find((p) => [p.id, p.phoneNumber, p.lid].filter(Boolean)
+          .some((id) => identidades.some((meuId) => areJidsSameUser(id, meuId))));
+        return {
+          jid: g.id,
+          nome: g.subject || g.id,
+          tipo: "grupo",
+          participantes: participantes.length,
+          somente_admin: Boolean(g.announce),
+          pode_publicar: !g.announce || Boolean(remetente?.admin || remetente?.isAdmin || remetente?.isSuperAdmin),
+        };
+      });
       grupos.sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
       return responderJson(res, 200, { ok: true, chats: grupos });
     }
@@ -367,7 +445,22 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+process.on("unhandledRejection", (err) => {
+  atualizarEstado(estadoConexao, String(err?.message || err || ""));
+});
+
+process.on("uncaughtException", (err) => {
+  atualizarEstado("disconnected", String(err?.message || err || ""));
+});
+
+server.on("error", (err) => {
+  console.error(`[Achadinhos WhatsApp Bridge] Falha no servidor HTTP: ${err.message}`);
+  process.exitCode = 1;
+});
+
 server.listen(PORT, HOST, () => {
   console.log(`[Achadinhos WhatsApp Bridge] Escutando em http://${HOST}:${PORT}`);
-  iniciarSocketWhatsApp().catch(() => {});
+  if (fs.existsSync(path.join(SESSION_DIR, "creds.json"))) {
+    iniciarSocketWhatsApp({ somentePareada: true }).catch(() => {});
+  }
 });

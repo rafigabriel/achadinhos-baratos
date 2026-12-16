@@ -1,40 +1,47 @@
 """Views e endpoints JSON do Achadinhos Hub — Central Web do Afiliado (Garimpo, Copy IA, WhatsApp e Métricas)."""
 
-from datetime import datetime, time, timedelta
+from datetime import timedelta
 from decimal import Decimal
+from functools import wraps
 import json
 import os
+from secrets import token_hex
 from urllib.request import urlopen
 
 from django.contrib import messages
-from django.contrib.admin.views.decorators import staff_member_required
+from django.contrib.auth.decorators import login_required
+from django.core import signing
+from django.core.exceptions import PermissionDenied
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import Avg, Count, Q
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
+from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils import timezone
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from .apresentacao import (
     gemini_api_configurada,
-    gerar_copy_conversao_oferta,
     limpar_titulo_seo_deterministico,
 )
+from .automacao_hub import ativar_automacao_hub, pausar_automacao_hub, servico_recente
 from .captura import (
     capturar_oferta_1clique,
+    extrair_identidade_url_oferta,
+    garantir_conta_afiliado_padrao,
     interpretar_decimal_br,
     shopee_api_configurada,
 )
-from .coleta import executar_coleta_shopee
 from .conectores.mercado_livre import (
     CATEGORIAS_RADAR_ML,
     ErroColeta,
     consultar_radar_top20_ml,
 )
 from .conectores.shopee import ErroShopee, buscar_ofertas_shopee
-from .curadoria import analisar_sinais_oferta, diagnosticar_publicacao, formatar_reais, montar_mensagem_oferta
-from .cupons import selecionar_melhor_cupom
+from .curadoria import diagnosticar_publicacao, formatar_reais
+from .forms_hub import BuscaHubForm, GrupoHubForm
 from .models import (
     BuscaSalva,
     CanalDestino,
@@ -56,23 +63,30 @@ from .models import (
     TipoDescontoCupom,
 )
 from .motor import (
+    coletar_fontes_automaticas_do_motor,
     contar_envios_dia_canal,
+    enviar_publicacao_planejada,
     executar_ciclo_motor,
     obter_fuso_canal,
     planejar_fila_motor,
 )
 from .servicos import (
-    PLACEHOLDER_LINK,
     aprovar_publicacao,
-    atualizar_rascunho_publicacao,
+    preparar_rascunho,
     confirmar_envio_incerto,
     descartar_publicacao,
     encerrar_publicacao,
+    enfileirar_para_curadoria,
+    excluir_busca_automatica,
+    excluir_grupo,
     liberar_reenvio_apos_incerteza,
-    publicar_automatico_canal,
     publicar_manualmente,
+    registrar_link_afiliado,
 )
-from .telegram import obter_token_telegram
+from .telegram import (
+    ErroTelegram, enviar_mensagem_telegram, identificar_bot_telegram, localizar_grupo_telegram,
+    obter_token_telegram, verificar_destino_telegram,
+)
 from .whatsapp import (
     ErroWhatsApp,
     desconectar_whatsapp,
@@ -92,6 +106,19 @@ NICHOS_RAPIDOS_SHOPEE: tuple[tuple[str, str], ...] = (
     ("Casa & Limpeza", "mop aspirador limpeza"),
     ("Fitness", "garrafa térmica academia"),
 )
+
+
+def operador_hub_required(view):
+    @login_required(login_url="hub_login")
+    @wraps(view)
+    def autorizado(request, *args, **kwargs):
+        if not request.user.is_active or not (
+            request.user.is_staff or request.user.has_perm("catalogo.operar_hub")
+        ):
+            raise PermissionDenied
+        return view(request, *args, **kwargs)
+
+    return autorizado
 
 
 def _status_rapido_whatsapp() -> dict:
@@ -129,6 +156,7 @@ def _contexto_base_hub(secao_ativa: str, *, status_wa: dict | None = None) -> di
     return {
         "secao_ativa": secao_ativa,
         "cfg_motor": cfg,
+        "servico_ativo": servico_recente(cfg, agora),
         "ultima_exec": ultima_exec,
         "contagens_menu": contagens,
         "integracoes": {
@@ -141,7 +169,7 @@ def _contexto_base_hub(secao_ativa: str, *, status_wa: dict | None = None) -> di
     }
 
 
-@staff_member_required
+@operador_hub_required
 @require_GET
 def hub_dashboard(request: HttpRequest) -> HttpResponse:
     agora = timezone.now()
@@ -164,7 +192,15 @@ def hub_dashboard(request: HttpRequest) -> HttpResponse:
             }
         )
 
-    proximos_disparos = planejar_fila_motor(agora=agora)[:6]
+    proximos_disparos = sorted(
+        (d for d in planejar_fila_motor(agora=agora) if d.horario_previsto),
+        key=lambda d: d.horario_previsto,
+    )[:6]
+    por_loja = {
+        linha["oferta__plataforma"]: linha["total"]
+        for linha in Publicacao.objects.filter(estado=EstadoPublicacao.APROVADA)
+        .values("oferta__plataforma").annotate(total=Count("pk"))
+    }
     ultimas_publicadas = list(
         Publicacao.objects.select_related("oferta", "canal", "link_afiliado", "cupom")
         .filter(estado__in=[EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA])
@@ -183,8 +219,11 @@ def hub_dashboard(request: HttpRequest) -> HttpResponse:
     ctx.update(
         {
             "canais_resumo": canais_resumo,
+            "aviso_whatsapp": any(c.tipo == TipoCanal.WHATSAPP and c.envio_automatico_whatsapp and not c.pausado for c in canais) and not ctx["integracoes"]["whatsapp"].get("connected"),
+            "aviso_telegram": any(c.tipo == TipoCanal.TELEGRAM and not c.pausado for c in canais) and not ctx["integracoes"]["telegram"],
             "proximos_disparos": proximos_disparos,
             "ultimas_publicadas": ultimas_publicadas,
+            "lojas_fila": [(loja, rotulo, por_loja.get(loja, 0)) for loja, rotulo in Plataforma.choices],
             "kpis": {
                 "enviadas_hoje": ctx["contagens_menu"]["publicadas_hoje"],
                 "fila_pronta": ctx["contagens_menu"]["aprovada"],
@@ -198,7 +237,19 @@ def hub_dashboard(request: HttpRequest) -> HttpResponse:
     return render(request, "catalogo/hub/dashboard.html", ctx)
 
 
-@staff_member_required
+@operador_hub_required
+@require_GET
+def hub_api_automacao(request: HttpRequest) -> JsonResponse:
+    cfg = ConfiguracaoMotor.obter()
+    agora = timezone.now()
+    return JsonResponse({
+        "ok": True, "pausada": cfg.pausa_global,
+        "servico_ativo": servico_recente(cfg, agora),
+        "iniciando": bool(cfg.servico_id and not cfg.pausa_global and (cfg.servico_visto_em or cfg.atualizado_em) > agora - timedelta(minutes=5)),
+    })
+
+
+@operador_hub_required
 @require_GET
 def hub_garimpo(request: HttpRequest) -> HttpResponse:
     aba = (request.GET.get("aba") or "shopee").strip().lower()
@@ -217,12 +268,19 @@ def hub_garimpo(request: HttpRequest) -> HttpResponse:
         cat_ml = "MLB1574"
 
     itens_radar_ml = []
+    sugestoes_ml = []
     erro_radar_ml = ""
     if aba == "radar_ml":
         try:
-            itens_radar_ml = consultar_radar_top20_ml(categoria_id=cat_ml, limite=20)
-        except ErroColeta as exc:
-            erro_radar_ml = str(exc)
+            radar = consultar_radar_top20_ml(categoria_id=cat_ml, limite=20)
+            itens_radar_ml = radar.itens
+        except ErroColeta:
+            erro_radar_ml = "O radar do Mercado Livre está indisponível. Use uma sugestão salva ou adicione um produto pelo link."
+        sugestoes_ml = list(
+            Oferta.objects.com_ultima_observacao().filter(
+                plataforma=Plataforma.MERCADO_LIVRE, categoria=cat_ml, ultima_coleta__isnull=False,
+            ).order_by("-ultima_coleta", "posicao_atual", "pk")[:12]
+        )
 
     ctx.update(
         {
@@ -236,6 +294,7 @@ def hub_garimpo(request: HttpRequest) -> HttpResponse:
             "categoria_ml_ativa": cat_ml,
             "categoria_ml_nome": nomes_cat_ml.get(cat_ml, cat_ml),
             "itens_radar_ml": itens_radar_ml,
+            "sugestoes_ml": sugestoes_ml,
             "erro_radar_ml": erro_radar_ml,
             "pre_url": (request.GET.get("url") or "").strip(),
             "pre_titulo": (request.GET.get("titulo") or "").strip(),
@@ -246,7 +305,7 @@ def hub_garimpo(request: HttpRequest) -> HttpResponse:
     return render(request, "catalogo/hub/garimpo.html", ctx)
 
 
-@staff_member_required
+@operador_hub_required
 @require_GET
 def hub_fila(request: HttpRequest) -> HttpResponse:
     aba = (request.GET.get("aba") or EstadoPublicacao.EM_REVISAO).strip()
@@ -271,10 +330,10 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
     plat_filtro = (request.GET.get("plataforma") or "").strip()
 
     ctx = _contexto_base_hub("fila")
-    qs = Publicacao.objects.select_related("oferta", "canal", "link_afiliado", "cupom").filter(estado=aba)
+    qs = Publicacao.objects.select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom").filter(estado=aba)
     if canal_filtro.isdigit():
         qs = qs.filter(canal_id=int(canal_filtro))
-    if plat_filtro in {Plataforma.SHOPEE, Plataforma.MERCADO_LIVRE}:
+    if plat_filtro in Plataforma.values:
         qs = qs.filter(oferta__plataforma=plat_filtro)
 
     if aba == EstadoPublicacao.PUBLICADA:
@@ -308,8 +367,9 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
                 "diag": diag,
                 "obs": obs_atual,
                 "preco_de": preco_de,
+                "versao_estudio": signing.dumps(_versao_estudio(pub), salt=_SALT_PREVIA + ".base", compress=True)
+                if diag is not None else "",
                 "preco_original_obs": str(obs_atual.preco_original) if (obs_atual and obs_atual.preco_original) else "",
-                "marca_foto": pub.canal.marca_efetiva_foto(),
             }
         )
 
@@ -333,7 +393,9 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
             "plat_filtro": plat_filtro,
             "itens_fila": itens_fila,
             "contagens_abas": contagens_abas,
-            "canais_todos": CanalDestino.objects.filter(ativo=True).order_by("nome"),
+            "canais_todos": CanalDestino.objects.filter(
+                Q(ativo=True) | Q(excluido_em__isnull=False, publicacoes__estado=aba),
+            ).order_by("nome").distinct(),
             "estilos_mensagem": EstiloMensagemCanal.choices,
             "cupons_vigentes": cupons_vigentes,
         }
@@ -341,9 +403,78 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
     return render(request, "catalogo/hub/fila.html", ctx)
 
 
-@staff_member_required
-@require_GET
-def hub_canais(request: HttpRequest) -> HttpResponse:
+def _buscas_afetadas_pela_exclusao(canal):
+    buscas = (
+        BuscaSalva.objects.filter(excluida_em__isnull=True)
+        .filter(Q(canal_destino=canal) | Q(canais_extras=canal))
+        .select_related("canal_destino")
+        .order_by("nome", "pk")
+        .distinct()
+    )
+    return [
+        {
+            "id": busca.pk,
+            "nome": busca.nome,
+            "plataforma": busca.plataforma,
+            "outros_grupos": [
+                {"id": grupo.pk, "nome": grupo.nome, "pausado": grupo.pausado}
+                for grupo in busca.canais_alvo_ativos()
+                if grupo.pk != canal.pk and (not busca.plataforma or grupo.aceita_plataforma(busca.plataforma))
+            ],
+        }
+        for busca in buscas
+    ]
+
+
+def _substitutos_para_exclusao(canal, afetadas):
+    lojas = {busca["plataforma"] for busca in afetadas}
+    if "" in lojas:
+        lojas.remove("")
+        lojas.update(loja for loja in Plataforma.values if canal.aceita_plataforma(loja))
+    candidatos = (
+        CanalDestino.objects.filter(ativo=True, tipo__in=[TipoCanal.WHATSAPP, TipoCanal.TELEGRAM])
+        .exclude(pk=canal.pk)
+        .exclude(identificador_externo="")
+        .order_by("nome", "pk")
+    )
+    return [grupo for grupo in candidatos if all(grupo.aceita_plataforma(loja) for loja in lojas)]
+
+
+def _substituir_destino_das_buscas(canal, substituto, afetadas):
+    ids = [busca["id"] for busca in afetadas]
+    for busca in BuscaSalva.objects.select_for_update().filter(pk__in=ids, excluida_em__isnull=True).order_by("pk"):
+        busca.canais_extras.remove(canal)
+        if busca.canal_destino_id == canal.pk:
+            busca.canais_extras.remove(substituto)
+            busca.canal_destino = substituto
+            busca.save(update_fields=["canal_destino"])
+        elif busca.canal_destino_id != substituto.pk:
+            busca.canais_extras.add(substituto)
+
+
+assinador_exclusao_grupo = signing.Signer(salt="catalogo.hub.exclusao_grupo")
+
+
+@operador_hub_required
+@require_http_methods(["GET", "POST"])
+def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpResponse:
+    grupos = CanalDestino.objects.filter(tipo__in=[TipoCanal.WHATSAPP, TipoCanal.TELEGRAM])
+    visiveis = grupos.filter(excluido_em__isnull=True)
+    grupo_excluir = request.GET.get("excluir", "")
+    if request.method == "GET" and grupo_excluir:
+        grupo = get_object_or_404(visiveis, pk=int(grupo_excluir) if grupo_excluir.isdecimal() else None)
+        afetadas = _buscas_afetadas_pela_exclusao(grupo)
+        em_dialogo = request.GET.get("popup") == "1"
+        template = "exclusao_grupo_conteudo.html" if em_dialogo else "confirmar_exclusao_grupo.html"
+        return render(request, f"catalogo/hub/{template}", {
+            "secao_ativa": "canais",
+            "grupo": grupo,
+            "em_dialogo": em_dialogo,
+            "buscas_afetadas": afetadas,
+            "grupos_substitutos": _substitutos_para_exclusao(grupo, afetadas) if afetadas else [],
+            "confirmacao": assinador_exclusao_grupo.sign_object([grupo.pk, grupo.nome, afetadas]),
+        })
+    canal = get_object_or_404(visiveis, pk=canal_id) if canal_id else None
     status_wa = obter_status_whatsapp()
     ctx = _contexto_base_hub("canais", status_wa=status_wa)
     grupos_wa = []
@@ -352,9 +483,44 @@ def hub_canais(request: HttpRequest) -> HttpResponse:
             grupos_wa = listar_grupos_whatsapp()
         except ErroWhatsApp:
             grupos_wa = []
+    form = GrupoHubForm(request.POST if request.method == "POST" else None, instance=canal)
+    if request.method == "POST" and form.is_valid():
+        grupo = form.save(commit=False)
+        destino_anterior = (
+            CanalDestino.objects.values_list("tipo", "identificador_externo").get(pk=canal.pk)
+            if canal else None
+        )
+        destino_alterado = destino_anterior != (grupo.tipo, grupo.identificador_externo)
+        if destino_alterado:
+            if grupo.tipo == TipoCanal.WHATSAPP:
+                encontrado = next((g for g in grupos_wa if g["jid"] == grupo.identificador_externo), None)
+                if encontrado is None:
+                    form.add_error("identificador_externo", "Conecte o WhatsApp e escolha um grupo da lista.")
+                elif encontrado.get("pode_publicar") is False:
+                    form.add_error("identificador_externo", "O número conectado precisa de permissão para publicar nesse grupo.")
+            if grupo.tipo == TipoCanal.TELEGRAM:
+                try:
+                    destino = verificar_destino_telegram(grupo.identificador_externo, token=obter_token_telegram())
+                    grupo.identificador_externo = destino["id"]
+                    if grupo.aceita_mercado_livre and not destino["publico"]:
+                        form.add_error("aceita_mercado_livre", "O destino do Telegram precisa ser público para o Mercado Livre.")
+                except ErroTelegram:
+                    form.add_error("identificador_externo", "Confirme o grupo no Telegram e verifique a permissão do bot.")
+            grupo.pausado = True
+            grupo.envio_automatico_whatsapp = grupo.tipo == TipoCanal.WHATSAPP
+        if not form.errors:
+            with transaction.atomic():
+                if grupo.pk:
+                    atual = get_object_or_404(visiveis.select_for_update(), pk=grupo.pk)
+                    grupo.ativo = atual.ativo
+                    if not destino_alterado:
+                        grupo.pausado = atual.pausado
+                grupo.save()
+            messages.success(request, "Grupo salvo.")
+            return redirect("hub_canais")
 
     agora = timezone.now()
-    canais = list(CanalDestino.objects.order_by("-ativo", "tipo", "nome"))
+    canais = visiveis.order_by("-ativo", "tipo", "nome")
     canais_detalhe = []
     for c in canais:
         tz = obter_fuso_canal(c)
@@ -372,38 +538,101 @@ def hub_canais(request: HttpRequest) -> HttpResponse:
             "status_wa": status_wa,
             "grupos_wa": grupos_wa,
             "canais_detalhe": canais_detalhe,
-            "estilos_mensagem": EstiloMensagemCanal.choices,
+            "grupos_excluidos": grupos.filter(excluido_em__isnull=False).order_by("-excluido_em", "nome"),
+            "form_grupo": form,
+            "canal_editando": canal,
         }
     )
     return render(request, "catalogo/hub/canais.html", ctx)
 
 
-@staff_member_required
-@require_GET
-def hub_automacao(request: HttpRequest) -> HttpResponse:
-    agora = timezone.now()
+@operador_hub_required
+@require_http_methods(["GET", "POST"])
+def hub_automacao(request: HttpRequest, busca_id: int | None = None) -> HttpResponse:
+    ativas = BuscaSalva.objects.filter(excluida_em__isnull=True)
+    busca = get_object_or_404(ativas, pk=busca_id) if busca_id else None
+    inicial = {}
+    if not busca and request.method == "GET" and request.GET.get("termo"):
+        termo = request.GET["termo"].strip()[:130]
+        inicial = {"nome": f"Shopee · {termo}", "termo": termo}
+        for campo in ("preco_maximo", "comissao_minima_percentual"):
+            if request.GET.get(campo):
+                try:
+                    inicial[campo] = interpretar_decimal_br(request.GET[campo], campo)
+                except ValidationError:
+                    continue
+        ordenacao = request.GET.get("ordenacao_shopee")
+        if ordenacao in {str(valor) for valor in OrdenacaoColetaShopee.values}:
+            inicial["ordenacao_shopee"] = int(ordenacao)
+        grupo = request.GET.get("grupo")
+        if grupo and grupo.isdigit():
+            inicial["destinos"] = [int(grupo)]
+    form = BuscaHubForm(request.POST if request.method == "POST" else None, instance=busca, initial=inicial)
+    if request.method == "POST" and form.is_valid():
+        with transaction.atomic():
+            if busca_id:
+                get_object_or_404(ativas.select_for_update(), pk=busca_id)
+            regra = form.save()
+            regra.canais_extras.set(c for c in form.cleaned_data["destinos"] if c.pk != regra.canal_destino_id)
+        messages.success(request, "Busca salva.")
+        return redirect("hub_automacao")
     ctx = _contexto_base_hub("automacao")
-    cupons = list(Cupom.objects.order_by("-ativo", "-criado_em")[:40])
     buscas = list(
-        BuscaSalva.objects.select_related("canal_destino")
+        ativas.select_related("canal_destino")
         .prefetch_related("canais_extras")
         .order_by("-abastecer_fila", "nome")
     )
-    canais_ativos = list(CanalDestino.objects.filter(ativo=True).order_by("nome"))
 
     ctx.update(
         {
-            "agora": agora,
-            "cupons": cupons,
             "buscas": buscas,
-            "canais_ativos": canais_ativos,
-            "ordenacoes_shopee": OrdenacaoColetaShopee.choices,
+            "buscas_excluidas": BuscaSalva.objects.filter(excluida_em__isnull=False).order_by("-excluida_em", "nome"),
+            "form_busca": form,
+            "busca_editando": busca,
         }
     )
     return render(request, "catalogo/hub/automacao.html", ctx)
 
 
-@staff_member_required
+@operador_hub_required
+@require_GET
+def hub_cupons(request: HttpRequest) -> HttpResponse:
+    ctx = _contexto_base_hub("garimpo")
+    ctx["agora"] = timezone.now()
+    ctx["cupons"] = Cupom.objects.order_by("-ativo", "-criado_em")[:40]
+    return render(request, "catalogo/hub/cupons.html", ctx)
+
+
+@operador_hub_required
+@require_POST
+def hub_api_telegram(request: HttpRequest) -> JsonResponse:
+    dados = _ler_json_hub(request)
+    acao = dados.get("acao")
+    token = obter_token_telegram()
+    try:
+        if acao == "gerar_codigo":
+            bot = identificar_bot_telegram(token=token)
+            comando = f"/conectar@{bot} {token_hex(6)}"
+            request.session["telegram_confirmacao"] = [comando, timezone.now().timestamp() + 600]
+            return JsonResponse({"ok": True, "bot": bot, "comando": comando})
+        if acao == "conferir_codigo":
+            confirmacao = request.session.get("telegram_confirmacao")
+            if not confirmacao or confirmacao[1] < timezone.now().timestamp():
+                return JsonResponse({"ok": False, "erro": "Gere um novo código para conectar o grupo."}, status=400)
+            destino = localizar_grupo_telegram(confirmacao[0], token=token)
+            if destino is None:
+                return JsonResponse({"ok": False, "erro": "Código ainda não encontrado. Envie o comando no grupo e tente novamente."}, status=400)
+            request.session.pop("telegram_confirmacao", None)
+            return JsonResponse({"ok": True, "destino": destino})
+        if acao == "verificar_endereco":
+            destino = verificar_destino_telegram(str(dados.get("endereco") or "").strip(), token=token)
+            return JsonResponse({"ok": True, "destino": destino})
+    except ErroTelegram:
+        return JsonResponse({"ok": False, "erro": "Não foi possível confirmar o Telegram. Confira se o bot está no grupo e pode publicar."}, status=400)
+    return JsonResponse({"ok": False, "erro": "Ação desconhecida."}, status=400)
+
+
+@operador_hub_required
 @require_GET
 def hub_metricas(request: HttpRequest) -> HttpResponse:
     agora = timezone.now()
@@ -489,7 +718,7 @@ def _ler_json_hub(request: HttpRequest) -> dict:
     return dados if isinstance(dados, dict) else {}
 
 
-@staff_member_required
+@operador_hub_required
 @require_POST
 def hub_api_garimpar_shopee(request: HttpRequest) -> JsonResponse:
     """Consulta interativa na Shopee Open API com filtros escolhidos pelo usuário no navegador."""
@@ -497,7 +726,7 @@ def hub_api_garimpar_shopee(request: HttpRequest) -> JsonResponse:
         return JsonResponse(
             {
                 "ok": False,
-                "erro": "Credenciais ACHADINHOS_SHOPEE_APP_ID / SECRET não encontradas no .env.",
+                "erro": "A Shopee ainda não está conectada ao Hub. Você pode adicionar uma oferta pelo link.",
             },
             status=400,
         )
@@ -588,13 +817,15 @@ def hub_api_garimpar_shopee(request: HttpRequest) -> JsonResponse:
     )
 
 
-@staff_member_required
+@operador_hub_required
 @require_POST
 def hub_api_enviar_card_fila(request: HttpRequest) -> JsonResponse:
     """Envia um card do Garimpo Shopee ou Radar ML direto para a fila (gerando link + copy IA)."""
     dados = _ler_json_hub(request)
     canal_id = dados.get("canal_id")
-    canais_ids = [int(canal_id)] if str(canal_id or "").isdigit() else None
+    if not str(canal_id or "").isdigit():
+        return JsonResponse({"ok": False, "erro": "Escolha o grupo que vai receber a oferta."}, status=400)
+    canais_ids = [int(canal_id)]
 
     carga = {
         "url": dados.get("url"),
@@ -611,7 +842,7 @@ def hub_api_enviar_card_fila(request: HttpRequest) -> JsonResponse:
         "imagem_url": dados.get("imagem_url") or "",
         "url_afiliado": dados.get("url_afiliado") or "",
         "canais_ids": canais_ids,
-        "aprovar_direto": bool(dados.get("aprovar_direto", True)),
+        "aprovar_direto": dados.get("aprovar_direto", False),
     }
     try:
         resultado = capturar_oferta_1clique(
@@ -642,7 +873,7 @@ def hub_api_enviar_card_fila(request: HttpRequest) -> JsonResponse:
     )
 
 
-@staff_member_required
+@operador_hub_required
 @require_POST
 def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
     """Transforma o filtro atual do Garimpo Shopee em uma BuscaSalva automática 24h."""
@@ -655,14 +886,11 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
         )
 
     canal_id = dados.get("canal_id")
-    if str(canal_id or "").isdigit():
-        canal = CanalDestino.objects.filter(pk=int(canal_id), ativo=True).first()
-    else:
-        canal = CanalDestino.objects.filter(ativo=True, aceita_shopee=True).order_by("pk").first()
+    canal = CanalDestino.objects.filter(pk=int(canal_id), ativo=True, aceita_shopee=True).first() if str(canal_id or "").isdigit() else None
 
     if canal is None:
         return JsonResponse(
-            {"ok": False, "erro": "Ative ao menos um canal habilitado para Shopee antes de salvar a regra."},
+            {"ok": False, "erro": "Escolha um grupo habilitado para Shopee antes de salvar a busca."},
             status=400,
         )
 
@@ -685,6 +913,8 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
     except (TypeError, ValueError):
         sort_type = 2
 
+    if not isinstance(dados.get("auto_aprovar", False), bool):
+        return JsonResponse({"ok": False, "erro": "Opção de aprovação inválida."}, status=400)
     nome_base = f"Shopee 24h · {keyword.title()}"[:140]
     nome_final = nome_base
     suf = 2
@@ -704,7 +934,8 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
         apenas_elegiveis=True,
         canal_destino=canal,
         abastecer_fila=True,
-        auto_aprovar=bool(dados.get("auto_aprovar", True)),
+        auto_aprovar=bool(dados.get("auto_aprovar", False)),
+        modo_revisao=not bool(dados.get("auto_aprovar", False)),
         coletar_shopee_automaticamente=True,
         intervalo_coleta_minutos=60,
     )
@@ -723,142 +954,129 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
     )
 
 
-def _enriquecer_preco_original_shopee_se_ausente(oferta: Oferta, obs: Observacao | None) -> None:
-    """Busca automaticamente o priceDiscountRate real na Shopee para ofertas antigas sem preco_original."""
-    if obs is None or obs.preco_original is not None:
-        return
-    if oferta.plataforma != Plataforma.SHOPEE or not shopee_api_configurada():
-        return
-    palavras = [p for p in (oferta.titulo or "").split() if len(p) >= 3][:5]
-    termo = " ".join(palavras)
-    if not termo:
-        return
-    try:
-        lote = buscar_ofertas_shopee(
-            observado_em=timezone.now(),
-            keyword=termo,
-            sort_type=2,
-            limite=15,
-        )
-    except ErroShopee:
-        return
-    for reg in lote.registros:
-        if str(reg.get("anuncio_id")) == str(oferta.anuncio_id):
-            p_orig = reg.get("preco_original")
-            d_pct = reg.get("desconto_loja_percentual")
-            if p_orig and p_orig > obs.preco:
-                obs.preco_original = p_orig
-                obs.desconto_loja_percentual = d_pct
-                obs.save(update_fields=["preco_original", "desconto_loja_percentual"])
-            break
+_SALT_PREVIA = "catalogo.estudio.v1"
 
 
-@staff_member_required
+def _versao_estudio(pub):
+    return [pub.pk, pub.estado, pub.destino_atual, pub.texto_mensagem, pub.modo_cupom,
+            pub.cupom_id, pub.estilo_publicacao, pub.canal.estilo_mensagem, pub.link_afiliado_id]
+
+
+def _selecionar_cupom(pub, escolha):
+    if escolha in (None, "", "nenhum"):
+        pub.modo_cupom = "nenhum" if escolha == "nenhum" else "automatico"
+        pub.cupom = None
+    else:
+        if not str(escolha).isascii() or not str(escolha).isdigit() or len(str(escolha)) > 18:
+            raise ValidationError("Cupom inválido.")
+        pub.cupom = Cupom.objects.filter(pk=int(escolha), plataforma=pub.oferta.plataforma).first()
+        if not pub.cupom:
+            raise ValidationError("Cupom não encontrado para esta loja.")
+        pub.modo_cupom = "especifico"
+
+
+@operador_hub_required
 @require_POST
 def hub_api_regerar_copy_ia(request: HttpRequest, pub_id: int) -> JsonResponse:
-    """Regera a copy de uma publicação com Gemini IA (permitindo trocar template/cupom/preço De ao vivo)."""
-    pub = get_object_or_404(
-        Publicacao.objects.select_related("oferta", "canal", "link_afiliado", "cupom"),
-        pk=pub_id,
-    )
+    """Gera uma prévia assinada, sem gravar publicação, grupo ou observação."""
+    pub = get_object_or_404(Publicacao.objects.select_related("oferta", "canal", "cupom"), pk=pub_id)
     dados = _ler_json_hub(request)
-    estilo = str(dados.get("estilo") or "").strip()
-    salvar_estilo_no_canal = bool(dados.get("salvar_estilo_canal", False))
-    cupom_id_raw = dados.get("cupom_id")
-    obs_atual = pub.oferta.observacoes.order_by("-observado_em").first()
-
-    if "preco_original" in dados and obs_atual is not None:
-        bruto_orig = str(dados.get("preco_original") or "").strip()
-        if bruto_orig:
-            try:
-                val_orig = interpretar_decimal_br(bruto_orig, "preco_original")
-            except ValidationError:
-                return JsonResponse({"ok": False, "erro": "Preço 'De' inválido (use ex.: 89,90)."}, status=400)
-            if val_orig > obs_atual.preco:
-                obs_atual.preco_original = val_orig
-                obs_atual.save(update_fields=["preco_original"])
-            else:
-                return JsonResponse(
-                    {"ok": False, "erro": f"O preço 'De' precisa ser maior que o preço atual (R$ {obs_atual.preco})."},
-                    status=400,
-                )
-        else:
-            _enriquecer_preco_original_shopee_se_ausente(pub.oferta, obs_atual)
-    else:
-        _enriquecer_preco_original_shopee_se_ausente(pub.oferta, obs_atual)
-
-    if estilo and estilo in set(EstiloMensagemCanal.values) and salvar_estilo_no_canal:
-        pub.canal.estilo_mensagem = estilo
-        pub.canal.save(update_fields=["estilo_mensagem"])
-
-    if cupom_id_raw == "nenhum":
-        pub.cupom = None
-        pub.save(update_fields=["cupom"])
-    elif str(cupom_id_raw or "").isdigit():
-        cupom_obj = Cupom.objects.filter(pk=int(cupom_id_raw), plataforma=pub.oferta.plataforma).first()
-        if cupom_obj:
-            pub.cupom = cupom_obj
-            pub.save(update_fields=["cupom"])
-
+    versao = _versao_estudio(pub)
     try:
-        atualizada = atualizar_rascunho_publicacao(
-            pub,
-            agora=timezone.now(),
-            forcar_ia=True,
-            estilo_override=estilo if estilo in set(EstiloMensagemCanal.values) else None,
-        )
+        if dados.get("preco_original") not in (None, ""):
+            raise ValidationError("O preço anterior vem da observação. Atualize a oferta para corrigi-lo.")
+        if "cupom_id" in dados:
+            _selecionar_cupom(pub, dados["cupom_id"])
+        obs = preparar_rascunho(pub, timezone.now(), estilo_override=dados.get("estilo"), forcar_ia=True)
     except ValidationError as exc:
-        return JsonResponse({"ok": False, "erro": "; ".join(exc.messages)}, status=400)
+        return JsonResponse({"ok": False, "erro": " ".join(exc.messages)}, status=400)
 
-    obs_refrescada = pub.oferta.observacoes.order_by("-observado_em").first()
-    return JsonResponse(
-        {
-            "ok": True,
-            "gancho": atualizada.gancho_criativo,
-            "titulo_exibicao": atualizada.titulo_exibicao,
-            "texto_mensagem": atualizada.texto_mensagem,
-            "preco_final": str(atualizada.preco_efetivo),
-            "preco_original": str(obs_refrescada.preco_original) if (obs_refrescada and obs_refrescada.preco_original) else "",
-            "codigo_cupom": atualizada.codigo_cupom_aplicado,
-            "gemini_ativo": gemini_api_configurada(),
-        }
-    )
+    previa = signing.dumps({
+        "versao": versao, "observacao": obs.pk, "produto": pub.produto_revisado, "estilo": pub.estilo_publicacao,
+        "salvar_estilo": dados.get("salvar_estilo_canal") is True,
+        "cupom": pub.cupom_id if pub.modo_cupom == "especifico" else ("nenhum" if pub.modo_cupom == "nenhum" else ""),
+        "copy": [pub.gancho_criativo, pub.titulo_exibicao],
+    }, salt=_SALT_PREVIA, compress=True)
+    return JsonResponse({
+        "ok": True, "previa": previa, "gancho": pub.gancho_criativo,
+        "titulo_exibicao": pub.titulo_exibicao, "texto_mensagem": pub.texto_mensagem,
+        "preco_final": str(pub.preco_efetivo), "codigo_cupom": pub.codigo_cupom_aplicado,
+        "preco_original": str(obs.preco_original or ""),
+    })
 
 
-@staff_member_required
+class ConflitoEstudio(ValidationError):
+    pass
+
+
+def _aplicar_edicao(pub, dados, texto):
+    if pub.estado not in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA} or pub.envio_reservado_em:
+        raise ConflitoEstudio("A publicação saiu da fila. Atualize a página.")
+    if pub.destino_aprovado and pub.destino_aprovado != pub.destino_atual and not dados.get("previa"):
+        raise ConflitoEstudio("O destino mudou. Confira o grupo e gere outra prévia.")
+    if dados.get("versao_base"):
+        try:
+            versao = signing.loads(dados["versao_base"], salt=_SALT_PREVIA + ".base")
+        except (signing.BadSignature, TypeError, AttributeError):
+            raise ConflitoEstudio("Atualize a fila antes de editar.") from None
+        if versao != _versao_estudio(pub):
+            raise ConflitoEstudio("A publicação ou o destino mudou. Atualize a fila antes de editar.")
+    base = dados.get("texto_base")
+    if base is not None and (not isinstance(base, str) or base.replace("\r\n", "\n") != pub.texto_mensagem.replace("\r\n", "\n")):
+        raise ConflitoEstudio("A mensagem mudou em outro dispositivo. Atualize a página antes de editar.")
+    if dados.get("previa"):
+        try:
+            opcoes = signing.loads(dados["previa"], salt=_SALT_PREVIA, max_age=1800)
+        except (signing.BadSignature, TypeError, AttributeError):
+            raise ConflitoEstudio("Prévia inválida ou vencida. Gere outra mensagem.") from None
+        if opcoes["versao"] != _versao_estudio(pub):
+            raise ConflitoEstudio("A publicação ou o destino mudou. Atualize a página.")
+        _selecionar_cupom(pub, opcoes["cupom"])
+        obs = preparar_rascunho(pub, timezone.now(), estilo_override=opcoes["estilo"], copy_previa=opcoes["copy"])
+        if obs.pk != opcoes["observacao"] or opcoes.get("produto") != pub.produto_revisado:
+            raise ConflitoEstudio("A oferta mudou. Gere outra prévia.")
+        if opcoes["salvar_estilo"]:
+            pub.canal.save(update_fields=["estilo_mensagem"])
+    pub.texto_mensagem = texto
+    if not pub.texto_protegido():
+        raise ValidationError("Preserve o corpo da oferta. Edite somente a abertura ou gere uma nova prévia.")
+    pub.estado = EstadoPublicacao.EM_REVISAO
+    pub.destino_aprovado = ""
+    pub.full_clean()
+    pub.save()
+
+
+@operador_hub_required
 @require_POST
 def hub_api_salvar_texto_pub(request: HttpRequest, pub_id: int) -> JsonResponse:
-    """Salva o texto editado no Estúdio de Copy e opcionalmente aprova ou dispara na hora."""
-    pub = get_object_or_404(
-        Publicacao.objects.select_related("oferta", "canal", "link_afiliado", "cupom"),
-        pk=pub_id,
-    )
+    pub = get_object_or_404(Publicacao, pk=pub_id)
     dados = _ler_json_hub(request)
-    novo_texto = str(dados.get("texto_mensagem") or "").strip()
-    acao_pos = str(dados.get("acao") or "salvar").strip()
-
-    if not novo_texto:
-        return JsonResponse({"ok": False, "erro": "O texto da mensagem não pode ficar vazio."}, status=400)
+    texto = str(dados.get("texto_mensagem") or "").strip().replace("\r\n", "\n")
+    acao = dados.get("acao", "salvar")
+    if not texto or acao not in ("salvar", "aprovar", "disparar", "copiar"):
+        return JsonResponse({"ok": False, "erro": "Informe a mensagem e uma ação válida."}, status=400)
 
     try:
-        if acao_pos in {"aprovar", "disparar"}:
-            pub = aprovar_publicacao(pub, texto_mensagem=novo_texto, agora=timezone.now())
-            if acao_pos == "disparar":
-                pub, _ = publicar_automatico_canal(pub, agora=timezone.now())
-                return JsonResponse(
-                    {"ok": True, "mensagem": f"Oferta disparada com sucesso em {pub.canal.nome}!"}
-                )
-            return JsonResponse({"ok": True, "mensagem": "Copy salva e oferta aprovada na fila!"})
-
-        pub.texto_mensagem = novo_texto
-        pub.full_clean()
-        pub.save(update_fields=["texto_mensagem"])
-        return JsonResponse({"ok": True, "mensagem": "Texto atualizado com sucesso."})
+        if acao == "disparar":
+            enviar_publicacao_planejada(pub, preparar=lambda atual: _aplicar_edicao(atual, dados, texto))
+            return JsonResponse({"ok": True, "mensagem": f"Oferta enviada para {pub.canal.nome}."})
+        with transaction.atomic():
+            pub = Publicacao.objects.select_for_update().get(pk=pub.pk)
+            if acao == "copiar":
+                diag = diagnosticar_publicacao(pub)
+                if (pub.estado != EstadoPublicacao.APROVADA or not diag.pronta or diag.cupom_alterado
+                        or not diag.link_ativo or pub.link_afiliado_id != diag.link_ativo.pk or texto != pub.texto_mensagem):
+                    raise ConflitoEstudio("A oferta precisa ser revisada antes da cópia. Atualize a fila.")
+                return JsonResponse({"ok": True, "texto_mensagem": pub.texto_mensagem})
+            _aplicar_edicao(pub, dados, texto)
+            if acao == "aprovar":
+                aprovar_publicacao(pub, texto_mensagem=texto)
+        return JsonResponse({"ok": True, "mensagem": "Oferta aprovada para envio." if acao == "aprovar" else "Rascunho salvo para revisão."})
     except ValidationError as exc:
-        return JsonResponse({"ok": False, "erro": "; ".join(exc.messages)}, status=400)
+        return JsonResponse({"ok": False, "erro": " ".join(exc.messages)}, status=409 if isinstance(exc, ConflitoEstudio) else 400)
 
 
-@staff_member_required
+@operador_hub_required
 @require_GET
 def hub_api_whatsapp_status(request: HttpRequest) -> JsonResponse:
     status = obter_status_whatsapp()
@@ -871,7 +1089,7 @@ def hub_api_whatsapp_status(request: HttpRequest) -> JsonResponse:
     return JsonResponse({"ok": True, "whatsapp": status, "grupos": grupos})
 
 
-@staff_member_required
+@operador_hub_required
 @require_POST
 def hub_api_whatsapp_acao(request: HttpRequest) -> JsonResponse:
     dados = _ler_json_hub(request)
@@ -900,17 +1118,40 @@ def hub_api_whatsapp_acao(request: HttpRequest) -> JsonResponse:
 # ---------------------------------------------------------------------------
 
 
-@staff_member_required
+@operador_hub_required
 @require_POST
 def hub_acao_post(request: HttpRequest) -> HttpResponse:
     acao = (request.POST.get("acao") or "").strip()
     proximo = (request.POST.get("next") or reverse("hub_dashboard")).strip()
-    if not proximo.startswith("/"):
+    if not proximo.startswith("/") or not url_has_allowed_host_and_scheme(
+        proximo, allowed_hosts={request.get_host()}, require_https=request.is_secure()
+    ):
         proximo = reverse("hub_dashboard")
     agora = timezone.now()
 
     try:
-        if acao == "alternar_pausa_global":
+        if acao == "ativar_automacao":
+            if not CanalDestino.objects.filter(ativo=True, pausado=False).exclude(identificador_externo="").exists():
+                raise ValidationError("Ative os envios de pelo menos um grupo antes de ligar a automação.")
+            ativar_automacao_hub()
+            messages.info(request, "Acompanhe o estado da automação nesta tela.")
+
+        elif acao == "pausar_automacao":
+            pausar_automacao_hub()
+            messages.success(request, "Automação pausada.")
+
+        elif acao == "testar_grupo":
+            canal = get_object_or_404(CanalDestino, pk=int(request.POST.get("canal_id") or 0), ativo=True)
+            texto = f"Mensagem de teste do Achadinhos para {canal.nome}."
+            if canal.tipo == TipoCanal.WHATSAPP:
+                enviar_mensagem_whatsapp(jid=canal.identificador_externo, texto=texto)
+            elif canal.tipo == TipoCanal.TELEGRAM:
+                enviar_mensagem_telegram(chat_id=canal.identificador_externo, texto=texto)
+            else:
+                raise ValidationError("Escolha um grupo do WhatsApp ou Telegram.")
+            messages.success(request, f"Mensagem de teste enviada para {canal.nome}.")
+
+        elif acao == "alternar_pausa_global":
             cfg = ConfiguracaoMotor.obter()
             cfg.pausa_global = not cfg.pausa_global
             cfg.motivo_pausa = "Pausado pelo operador no Hub" if cfg.pausa_global else ""
@@ -934,86 +1175,71 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
                     f"Ciclo executado: {exec_res.enviadas} enviada(s), {exec_res.abastecidas} abastecida(s) pelas buscas, {exec_res.retidas} na fila.",
                 )
 
+        elif acao in {"excluir_grupo", "restaurar_grupo"}:
+            with transaction.atomic():
+                canal = get_object_or_404(
+                    CanalDestino.objects.select_for_update(), pk=int(request.POST.get("canal_id") or 0),
+                    tipo__in=[TipoCanal.WHATSAPP, TipoCanal.TELEGRAM],
+                )
+                if acao == "excluir_grupo" and canal.excluido_em is None:
+                    parametro = "revisar_exclusao" if request.POST.get("em_dialogo") == "1" else "excluir"
+                    caminho_confirmacao = f"{reverse('hub_canais')}?{parametro}={canal.pk}"
+                    try:
+                        confirmado = assinador_exclusao_grupo.unsign_object(request.POST.get("confirmacao", ""))
+                    except signing.BadSignature:
+                        confirmado = None
+                    afetadas = _buscas_afetadas_pela_exclusao(canal)
+                    if confirmado != [canal.pk, canal.nome, afetadas]:
+                        messages.warning(request, "Confira quais buscas usam o grupo antes de confirmar a exclusão.")
+                        return redirect(caminho_confirmacao)
+                    substituto_id = request.POST.get("grupo_substituto", "").strip()
+                    if substituto_id:
+                        substituto = next((
+                            grupo for grupo in _substitutos_para_exclusao(canal, afetadas)
+                            if str(grupo.pk) == substituto_id
+                        ), None)
+                        if not afetadas or substituto is None:
+                            messages.warning(request, "Escolha um substituto disponível e compatível com todas as buscas vinculadas.")
+                            return redirect(caminho_confirmacao)
+                        _substituir_destino_das_buscas(canal, substituto, afetadas)
+                        messages.success(request, f"As buscas vinculadas agora usam o grupo '{substituto.nome}'.")
+                    excluir_grupo(canal, agora=agora)
+                    messages.success(request, f"Grupo '{canal.nome}' excluído do Hub. Você pode restaurá-lo em Grupos excluídos.")
+                elif acao == "restaurar_grupo" and canal.excluido_em is not None:
+                    CanalDestino.objects.filter(pk=canal.pk).update(excluido_em=None, ativo=True, pausado=True)
+                    messages.success(request, f"Grupo '{canal.nome}' restaurado com os envios pausados.")
+
         elif acao == "alternar_pausa_canal":
-            canal = get_object_or_404(CanalDestino, pk=int(request.POST.get("canal_id") or 0))
+            visiveis = CanalDestino.objects.filter(excluido_em__isnull=True)
+            canal = get_object_or_404(visiveis, pk=int(request.POST.get("canal_id") or 0))
+            if canal.pausado and canal.tipo == TipoCanal.TELEGRAM:
+                try:
+                    verificar_destino_telegram(canal.identificador_externo, token=obter_token_telegram())
+                except ErroTelegram:
+                    raise ValidationError("Confirme se o bot do Telegram está no grupo e pode publicar.") from None
+            elif canal.pausado and canal.tipo == TipoCanal.WHATSAPP and canal.envio_automatico_whatsapp:
+                if not any(g["jid"] == canal.identificador_externo and g.get("pode_publicar", True) for g in listar_grupos_whatsapp()):
+                    raise ValidationError("Conecte um número de WhatsApp com permissão para publicar nesse grupo.")
             canal.pausado = not canal.pausado
-            canal.save(update_fields=["pausado"])
+            if not visiveis.filter(pk=canal.pk).update(pausado=canal.pausado):
+                raise ValidationError("Este grupo foi excluído do Hub.")
             messages.success(
                 request,
                 f"Canal '{canal.nome}' {'pausado' if canal.pausado else 'retomado'}.",
             )
-
-        elif acao == "salvar_canal":
-            canal_id = (request.POST.get("canal_id") or "").strip()
-            if canal_id.isdigit():
-                canal = get_object_or_404(CanalDestino, pk=int(canal_id))
-            else:
-                canal = CanalDestino()
-
-            tipo = (request.POST.get("tipo") or TipoCanal.WHATSAPP).strip()
-            canal.nome = (request.POST.get("nome") or "").strip()
-            canal.tipo = tipo if tipo in {TipoCanal.WHATSAPP, TipoCanal.TELEGRAM} else TipoCanal.WHATSAPP
-            ident = (request.POST.get("identificador_externo") or "").strip()
-            grupo_select = (request.POST.get("grupo_whatsapp_jid") or "").strip()
-            if canal.tipo == TipoCanal.WHATSAPP and grupo_select:
-                ident = grupo_select
-            canal.identificador_externo = ident
-            canal.publico = True
-            canal.aceita_shopee = request.POST.get("aceita_shopee") == "1"
-            canal.aceita_mercado_livre = request.POST.get("aceita_mercado_livre") == "1"
-            if not canal.aceita_shopee and not canal.aceita_mercado_livre:
-                canal.aceita_shopee = True
-                canal.aceita_mercado_livre = True
-
-            estilo = (request.POST.get("estilo_mensagem") or EstiloMensagemCanal.VITRINE_DESCONTO).strip()
-            if estilo in set(EstiloMensagemCanal.values):
-                canal.estilo_mensagem = estilo
-
-            canal.usar_gancho_ia = request.POST.get("usar_gancho_ia") == "1"
-            canal.limpar_titulo_ia = request.POST.get("limpar_titulo_ia") == "1"
-            canal.enviar_foto = request.POST.get("enviar_foto") == "1"
-            canal.carimbar_marca_foto = request.POST.get("carimbar_marca_foto") == "1"
-            canal.texto_marca_foto = (request.POST.get("texto_marca_foto") or "").strip()[:60]
-            canal.sub_id_padrao = (request.POST.get("sub_id_padrao") or "").strip()[:50]
-
-            if canal.tipo == TipoCanal.WHATSAPP:
-                canal.envio_automatico_whatsapp = request.POST.get("envio_automatico_whatsapp") == "1"
-            else:
-                canal.envio_automatico_whatsapp = False
-
-            intervalo_min = max(1, int(request.POST.get("intervalo_minutos") or (4 if canal.tipo == TipoCanal.WHATSAPP else 2)))
-            canal.intervalo_minimo_segundos = max(60, intervalo_min * 60)
-            canal.variacao_maxima_segundos = 45 if canal.tipo == TipoCanal.WHATSAPP else 20
-            canal.limite_diario = max(1, min(500, int(request.POST.get("limite_diario") or 30)))
-            canal.operar_24h = request.POST.get("operar_24h") == "1"
-
-            h_ini = (request.POST.get("janela_inicio") or "08:00").strip()
-            h_fim = (request.POST.get("janela_fim") or "22:00").strip()
-            try:
-                p_i = [int(x) for x in h_ini.split(":")[:2]]
-                p_f = [int(x) for x in h_fim.split(":")[:2]]
-                canal.janela_inicio = time(p_i[0], p_i[1])
-                canal.janela_fim = time(p_f[0], p_f[1])
-            except (ValueError, IndexError):
-                pass
-
-            canal.ativo = True
-            canal.full_clean()
-            canal.save()
-            messages.success(request, f"Canal '{canal.nome}' salvo com sucesso!")
 
         elif acao in {"aprovar_pub", "disparar_agora", "descartar_pub", "encerrar_pub", "voltar_revisao", "confirmar_manual", "confirmar_incerto", "liberar_incerto"}:
             pub = get_object_or_404(
                 Publicacao.objects.select_related("oferta", "canal"),
                 pk=int(request.POST.get("pub_id") or 0),
             )
+            if pub.canal.excluido_em is not None and acao in {"aprovar_pub", "disparar_agora", "confirmar_manual"}:
+                raise ValidationError("Restaure o grupo antes de preparar um novo envio.")
             if acao == "aprovar_pub":
                 aprovar_publicacao(pub, agora=agora)
                 messages.success(request, f"Oferta aprovada na fila de {pub.canal.nome}.")
             elif acao == "disparar_agora":
-                if pub.estado == EstadoPublicacao.EM_REVISAO:
-                    pub = aprovar_publicacao(pub, agora=agora)
-                publicar_automatico_canal(pub, agora=agora)
+                enviar_publicacao_planejada(pub)
                 messages.success(request, f"Disparo enviado para {pub.canal.nome}!")
             elif acao == "confirmar_manual":
                 publicar_manualmente(pub, agora=agora)
@@ -1026,9 +1252,10 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
                 encerrar_publicacao(pub, motivo="Encerrada no Hub", atualizar_telegram=atualizar_remoto, agora=agora)
                 messages.info(request, "Oferta marcada como encerrada.")
             elif acao == "voltar_revisao":
-                if pub.estado == EstadoPublicacao.APROVADA:
-                    pub.estado = EstadoPublicacao.EM_REVISAO
-                    pub.save(update_fields=["estado"])
+                if Publicacao.objects.filter(
+                    pk=pub.pk, estado=EstadoPublicacao.APROVADA, envio_reservado_em__isnull=True,
+                    canal__excluido_em__isnull=True,
+                ).update(estado=EstadoPublicacao.EM_REVISAO):
                     messages.info(request, "Devolvida para revisão.")
             elif acao == "confirmar_incerto":
                 confirmar_envio_incerto(pub, agora=agora)
@@ -1046,11 +1273,12 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
                 "categoria": request.POST.get("categoria"),
                 "url_afiliado": request.POST.get("url_afiliado"),
                 "imagem_url": request.POST.get("imagem_url"),
-                "aprovar_direto": request.POST.get("modo_fila") != "revisao",
+                "aprovar_direto": request.POST.get("modo_fila") == "aprovar",
             }
             canal_especifico = (request.POST.get("canal_id") or "").strip()
-            if canal_especifico.isdigit():
-                carga["canais_ids"] = [int(canal_especifico)]
+            if not canal_especifico.isdigit():
+                raise ValidationError("Escolha um grupo para a oferta.")
+            carga["canais_ids"] = [int(canal_especifico)]
             if (request.POST.get("cupom_valor") or "").strip():
                 carga["cupom"] = {
                     "codigo": request.POST.get("cupom_codigo"),
@@ -1106,44 +1334,83 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
             cupom.save(update_fields=["ativo"])
             messages.info(request, f"Cupom '{cupom.nome}' {'ativado' if cupom.ativo else 'desativado'}.")
 
-        elif acao == "alternar_busca":
-            busca = get_object_or_404(BuscaSalva, pk=int(request.POST.get("busca_id") or 0))
-            busca.abastecer_fila = not busca.abastecer_fila
-            if not busca.abastecer_fila:
-                busca.auto_aprovar = False
-            else:
-                busca.auto_aprovar = True
-            busca.save(update_fields=["abastecer_fila", "auto_aprovar"])
-            messages.success(
-                request,
-                f"Regra '{busca.nome}' {'ativada no Piloto 24h' if busca.abastecer_fila else 'pausada'}.",
-            )
+        elif acao in {"alternar_busca", "pausar_busca", "retomar_busca", "buscar_agora"}:
+            consultar_agora = acao == "buscar_agora"
+            with transaction.atomic():
+                busca = get_object_or_404(
+                    BuscaSalva.objects.select_for_update(), pk=int(request.POST.get("busca_id") or 0), excluida_em__isnull=True,
+                )
+                if not consultar_agora:
+                    ativa_antes = busca.abastecer_fila
+                    busca.abastecer_fila = acao == "retomar_busca" or (acao == "alternar_busca" and not ativa_antes)
+                    busca.auto_aprovar = busca.abastecer_fila and not busca.modo_revisao
+                    if not busca.abastecer_fila:
+                        busca.coleta_solicitada_em = None
+                    consultar_agora = busca.abastecer_fila and not ativa_antes
+                if consultar_agora and busca.tem_coleta_remota:
+                    busca.coleta_solicitada_em = agora
+                busca.save(update_fields=["abastecer_fila", "auto_aprovar", "coleta_solicitada_em"])
+            if acao != "buscar_agora":
+                messages.success(request, f"Busca '{busca.nome}' {'retomada' if busca.abastecer_fila else 'pausada'}.")
+            if consultar_agora and not busca.tem_coleta_remota:
+                total = busca.resultados(agora=agora).count()
+                resultado = "1 oferta corresponde" if total == 1 else f"{total} ofertas correspondem"
+                messages.success(request, f"Busca '{busca.nome}' concluída. {resultado} aos filtros no catálogo do Hub.")
+            elif consultar_agora:
+                cfg = ConfiguracaoMotor.obter()
+                if busca.abastecer_fila and not cfg.pausa_global and servico_recente(cfg, agora):
+                    messages.info(request, "Busca solicitada. A automação vai rodá-la na próxima rodada.")
+                else:
+                    try:
+                        coletar_fontes_automaticas_do_motor(busca_id=busca.pk, solicitacao=agora)
+                    except (ErroColeta, ErroShopee, ValidationError):
+                        BuscaSalva.objects.filter(pk=busca.pk, abastecer_fila=False, coleta_solicitada_em=agora).update(
+                            coleta_solicitada_em=None,
+                        )
+                        raise
+                    if BuscaSalva.objects.filter(pk=busca.pk, ultima_coleta_remota_em__gte=agora).exists():
+                        messages.success(request, "Busca concluída. Veja a data da última busca abaixo.")
 
-        elif acao == "coletar_busca_agora":
+        elif acao == "excluir_busca":
             busca = get_object_or_404(BuscaSalva, pk=int(request.POST.get("busca_id") or 0))
-            canais = busca.canais_alvo_ativos()
-            coleta_id = f"hub-b{busca.pk}-{int(agora.timestamp())}"
-            res = executar_coleta_shopee(
-                coleta_id=coleta_id,
-                keyword=busca.termo or busca.categoria,
-                categoria_destino=busca.categoria or busca.termo or "Shopee Hub",
-                sort_type=int(busca.ordenacao_shopee or 2),
-                limite=15,
-                preco_maximo=busca.preco_maximo,
-                comissao_minima_pct=busca.comissao_minima_percentual,
-                canais_para_link=canais,
-                etiqueta_busca=f"busca{busca.pk}",
-                simular=False,
-                agora=agora,
-            )
-            busca.ultima_coleta_remota_em = agora
-            busca.save(update_fields=["ultima_coleta_remota_em"])
-            messages.success(
-                request,
-                f"Garimpo concluído: {res.novas} nova(s) observação(ões) e {res.links_gerados} link(s) curto(s) emitido(s)!",
-            )
+            excluir_busca_automatica(busca, agora=agora)
+            messages.success(request, f"Busca '{busca.nome}' excluída. Você pode restaurá-la em Buscas excluídas.")
 
-    except (ValidationError, ErroColeta, ErroShopee, ErroWhatsApp, ValueError) as exc:
+        elif acao == "restaurar_busca":
+            busca = get_object_or_404(BuscaSalva, pk=int(request.POST.get("busca_id") or 0))
+            restaurada = BuscaSalva.objects.filter(pk=busca.pk, excluida_em__isnull=False).update(
+                excluida_em=None, abastecer_fila=False, auto_aprovar=False,
+            )
+            if restaurada:
+                messages.success(request, f"Busca '{busca.nome}' restaurada e pausada.")
+
+        elif acao == "importar_links_ml":
+            canal = get_object_or_404(CanalDestino, pk=int(request.POST.get("canal_id") or 0), ativo=True, aceita_mercado_livre=True)
+            linhas = [linha.split() for linha in (request.POST.get("links") or "").splitlines() if linha.strip()]
+            if not 1 <= len(linhas) <= 30:
+                raise ValidationError("Informe de 1 a 30 linhas, com o endereço do produto e o link de afiliado.")
+            com_oferta = []
+            for numero, par in enumerate(linhas, start=1):
+                if len(par) != 2:
+                    raise ValidationError(f"Linha {numero}: informe o endereço do produto seguido do link de afiliado.")
+                ident = extrair_identidade_url_oferta(par[0], plataforma_informada=Plataforma.MERCADO_LIVRE)
+                ofertas = Oferta.objects.filter(plataforma=Plataforma.MERCADO_LIVRE, anuncio_id=ident["anuncio_id"])
+                if ofertas.count() != 1:
+                    raise ValidationError(f"Linha {numero}: abra o produto no Hub para selecionar o anúncio e a variante.")
+                com_oferta.append((ofertas.get(), par[1]))
+            with transaction.atomic():
+                conta = garantir_conta_afiliado_padrao(Plataforma.MERCADO_LIVRE)
+                for oferta, link in com_oferta:
+                    registrar_link_afiliado(
+                        oferta=oferta, conta=conta, canal=canal, url_afiliado=link,
+                        gerado_em=agora, substituir_ativo=True, confirmar_elegibilidade=True,
+                    )
+                    enfileirar_para_curadoria(oferta=oferta, canal=canal, criada_em=agora)
+            messages.success(request, f"{len(com_oferta)} ofertas adicionadas para revisar em {canal.nome}.")
+
+    except OSError:
+        messages.error(request, "Não foi possível iniciar a automação no computador do Hub.")
+    except (ValidationError, ErroColeta, ErroShopee, ErroWhatsApp, ErroTelegram, ValueError) as exc:
         detalhe = "; ".join(exc.messages) if isinstance(exc, ValidationError) else str(exc)
         messages.error(request, detalhe)
 

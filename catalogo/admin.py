@@ -41,7 +41,7 @@ from .models import (
     TipoCanal,
     TipoDescontoCupom,
 )
-from .motor import prever_publicacao_no_motor
+from .motor import enviar_publicacao_planejada, prever_publicacao_no_motor
 from .servicos import (
     aprovar_publicacao,
     atualizar_rascunho_publicacao,
@@ -51,7 +51,6 @@ from .servicos import (
     enfileirar_para_curadoria,
     liberar_reenvio_apos_incerteza,
     publicar_manualmente,
-    publicar_no_telegram,
 )
 from .telegram import obter_token_telegram
 
@@ -311,14 +310,12 @@ class CanalDestinoAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Layout da mensagem, foto @canal e IA",
+            "Layout da mensagem, foto e IA",
             {
                 "fields": (
                     "estilo_mensagem",
                     "ordem_blocos",
                     "enviar_foto",
-                    "carimbar_marca_foto",
-                    "texto_marca_foto",
                     "usar_gancho_ia",
                 )
             },
@@ -338,7 +335,7 @@ class CanalDestinoAdmin(admin.ModelAdmin):
 
     @admin.action(description="Retomar envio automático nos canais selecionados")
     def retomar_envio_automatico(self, request, queryset):
-        atualizados = queryset.update(pausado=False)
+        atualizados = queryset.filter(excluido_em__isnull=True).update(pausado=False)
         self.message_user(request, f"{atualizados} canal(is) liberado(s) no motor.", level=messages.SUCCESS)
 
 
@@ -702,8 +699,6 @@ class PublicacaoAdmin(admin.ModelAdmin):
         try:
             jpeg_bytes = baixar_e_preparar_foto_oferta(
                 url_img,
-                marca=pub.canal.marca_efetiva_foto(),
-                aplicar_carimbo=bool(pub.canal.carimbar_marca_foto),
             )
         except ErroMidiaOferta as exc:
             raise Http404(str(exc)) from None
@@ -850,6 +845,12 @@ class PublicacaoAdmin(admin.ModelAdmin):
             somente_leitura.extend(["busca_origem", "agendada_para", "texto_mensagem"])
         return tuple(somente_leitura)
 
+    def save_model(self, request, obj, form, change):
+        if change and (obj.estado == EstadoPublicacao.ENVIO_INCERTO or obj.envio_reservado_em):
+            # Somente a conciliação pode gravar o ID informado pelo operador.
+            return
+        super().save_model(request, obj, form, change)
+
     def get_changeform_initial_data(self, request):
         inicial = super().get_changeform_initial_data(request)
         oferta_param = request.GET.get("oferta")
@@ -959,7 +960,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
             if "_publicar_manual" in request.POST:
                 _, enviada = publicar_manualmente(obj)
                 msg = (
-                    "Publicação manual confirmada. Use o botão de cópia para compartilhar no canal."
+                    "Publicação manual registrada no histórico."
                     if enviada
                     else "Esta oferta já constava como publicada."
                 )
@@ -967,13 +968,19 @@ class PublicacaoAdmin(admin.ModelAdmin):
                 return HttpResponseRedirect(url_edicao)
 
             if "_publicar_telegram" in request.POST:
-                pub_enviada, enviada = publicar_no_telegram(obj)
-                msg = (
-                    f"Oferta publicada no Telegram (message_id {pub_enviada.id_mensagem_externa})."
-                    if enviada
-                    else "Envio ignorado: a publicação já havia sido enviada anteriormente."
-                )
-                self.message_user(request, msg, level=messages.SUCCESS)
+                if obj.canal.tipo != TipoCanal.TELEGRAM:
+                    raise ValidationError("Selecione um canal Telegram.")
+
+                def enviar_apos_salvar():
+                    try:
+                        resultado = enviar_publicacao_planejada(obj)
+                    except ValidationError as exc:
+                        self.message_user(request, " ".join(exc.messages), level=messages.ERROR)
+                    else:
+                        self.message_user(request, resultado.detalhe, level=messages.SUCCESS)
+
+                # O admin envolve a edição numa transação. A reserva precisa ser durável.
+                transaction.on_commit(enviar_apos_salvar)
                 return HttpResponseRedirect(url_edicao)
 
             if "_confirmar_incerto" in request.POST:

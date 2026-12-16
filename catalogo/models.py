@@ -1,6 +1,7 @@
+import re
 from datetime import time
 from decimal import Decimal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
@@ -30,6 +31,7 @@ class EscopoQuarentena(models.TextChoices):
 class Plataforma(models.TextChoices):
     MERCADO_LIVRE = "mercado_livre", "Mercado Livre"
     SHOPEE = "shopee", "Shopee"
+    AMAZON = "amazon", "Amazon"
 
 
 class TipoCanal(models.TextChoices):
@@ -70,7 +72,7 @@ class EstiloMensagemCanal(models.TextChoices):
 
 
 BLOCOS_LAYOUT_VALIDOS = (
-    "publicidade",
+    "categoria",
     "gancho",
     "titulo",
     "preco",
@@ -78,9 +80,8 @@ BLOCOS_LAYOUT_VALIDOS = (
     "sinais",
     "conferencia",
     "link",
-    "aviso_comissao",
 )
-ORDEM_BLOCOS_PADRAO = "publicidade,gancho,titulo,preco,cupom,sinais,link,aviso_comissao"
+ORDEM_BLOCOS_PADRAO = "categoria,gancho,titulo,preco,cupom,sinais,link"
 
 
 class EstadoPublicacao(models.TextChoices):
@@ -116,7 +117,7 @@ def _validar_estrutura_https(url):
 
 
 def validar_url_produto(plataforma, url):
-    dominios = {"mercado_livre": "mercadolivre.com.br", "shopee": "shopee.com.br"}
+    dominios = {Plataforma.MERCADO_LIVRE: "mercadolivre.com.br", Plataforma.SHOPEE: "shopee.com.br", Plataforma.AMAZON: "amazon.com.br"}
     dominio = dominios.get(plataforma)
     if not dominio:
         return  # O campo plataforma tem validação independente.
@@ -128,7 +129,7 @@ def validar_url_produto(plataforma, url):
 
 
 def validar_url_afiliado(plataforma, url):
-    if plataforma not in {Plataforma.MERCADO_LIVRE, Plataforma.SHOPEE}:
+    if plataforma not in Plataforma.values:
         return
     partes = _validar_estrutura_https(url)
     host = (partes.hostname or "") if partes else ""
@@ -148,6 +149,10 @@ def validar_url_afiliado(plataforma, url):
             em_curto_shopee = host in {"s.shopee.com.br", "shope.ee"}
             em_dominio_br = host == "shopee.com.br" or host.endswith(".shopee.com.br")
             permitido = em_curto_shopee or em_dominio_br
+        elif plataforma == Plataforma.AMAZON:
+            permitido = host in {"amazon.com.br", "www.amazon.com.br"} and bool(
+                parse_qs(partes.query).get("tag", [""])[0]
+            )
     if not permitido:
         raise ValidationError({"url_afiliado": "Use um link HTTPS oficial de afiliado da plataforma."})
 
@@ -253,6 +258,8 @@ class ExecucaoColeta(models.Model):
     existentes = models.PositiveIntegerField("observações já existentes", default=0)
     ignorados = models.JSONField("motivos de descarte", default=list, blank=True)
     erro = models.TextField("última falha", blank=True)
+    ofertas_encontradas = models.ManyToManyField(Oferta, blank=True, related_name="coletas_com_oferta")
+    proxima_pagina_shopee = models.PositiveIntegerField(default=1, db_default=1, editable=False)
 
     class Meta:
         verbose_name = "execução de coleta"
@@ -377,6 +384,8 @@ class CanalDestino(models.Model):
     )
     aceita_mercado_livre = models.BooleanField("habilitado para Mercado Livre", default=False)
     aceita_shopee = models.BooleanField("habilitado para Shopee", default=False)
+    aceita_amazon = models.BooleanField("destino validado para Amazon", default=False)
+    alternar_lojas = models.BooleanField("alternar lojas nas publicações", default=True)
     sub_id_padrao = models.CharField(
         "Sub_id / etiqueta padrão do canal",
         max_length=50,
@@ -384,6 +393,7 @@ class CanalDestino(models.Model):
         help_text="Opcional (ex.: tg_casa). Na Shopee, é gravado automaticamente como Sub_id do link curto.",
     )
     ativo = models.BooleanField(default=True)
+    excluido_em = models.DateTimeField("excluído em", null=True, blank=True, editable=False)
     pausado = models.BooleanField(
         "envio automático pausado",
         default=False,
@@ -458,8 +468,8 @@ class CanalDestino(models.Model):
         max_length=240,
         default=ORDEM_BLOCOS_PADRAO,
         help_text=(
-            "Blocos separados por vírgula: publicidade, gancho, titulo, preco, cupom, sinais, conferencia, link, aviso_comissao. "
-            "(publicidade e link são sempre obrigatórios)."
+            "Blocos separados por vírgula: categoria, gancho, titulo, preco, cupom, sinais, conferencia, link. "
+            "O link é obrigatório."
         ),
     )
     enviar_foto = models.BooleanField(
@@ -469,14 +479,14 @@ class CanalDestino(models.Model):
     )
     carimbar_marca_foto = models.BooleanField(
         "carimbar selo @canal na foto",
-        default=True,
-        help_text="Aplica etiqueta discreta com a marca do canal na imagem enviada.",
+        default=False,
+        editable=False,
     )
     texto_marca_foto = models.CharField(
         "texto do selo na foto",
         max_length=60,
         blank=True,
-        help_text="Opcional (ex.: @BeneBenito). Se vazio, usa o endereço @ do canal ou o nome.",
+        editable=False,
     )
     usar_gancho_ia = models.BooleanField(
         "gerar gancho criativo com IA (com fallback automático)",
@@ -499,6 +509,10 @@ class CanalDestino(models.Model):
         verbose_name_plural = "canais de destino"
         ordering = ["nome"]
         constraints = [
+            models.CheckConstraint(
+                condition=models.Q(excluido_em__isnull=True) | models.Q(ativo=False, pausado=True),
+                name="canal_excluido_sem_envios",
+            ),
             models.CheckConstraint(
                 condition=models.Q(aceita_mercado_livre=False) | models.Q(publico=True),
                 name="canal_ml_exige_publico",
@@ -531,6 +545,8 @@ class CanalDestino(models.Model):
             return self.aceita_mercado_livre
         if plataforma == Plataforma.SHOPEE:
             return self.aceita_shopee
+        if plataforma == Plataforma.AMAZON:
+            return self.aceita_amazon
         return False
 
     def dias_ativos_conjunto(self) -> set[int]:
@@ -561,26 +577,17 @@ class CanalDestino(models.Model):
         limpo = _re.sub(r"[^a-zA-Z0-9]", "", base)[:50]
         return limpo or f"canal{self.pk or 1}"
 
-    def marca_efetiva_foto(self) -> str:
-        manual = (self.texto_marca_foto or "").strip()
-        if manual:
-            return manual[:60]
-        ext = (self.identificador_externo or "").strip()
-        if ext.startswith("@"):
-            return ext[:60]
-        return (self.nome or "@achadinhos").strip()[:60]
-
     def blocos_layout_efetivos(self) -> tuple[str, ...]:
         bruto = (self.ordem_blocos or ORDEM_BLOCOS_PADRAO).strip()
         vistos: list[str] = []
         for item in bruto.split(","):
             chave = item.strip().lower()
+            if chave == "publicidade":
+                chave = "categoria"
             if chave in BLOCOS_LAYOUT_VALIDOS and chave not in vistos:
                 vistos.append(chave)
         if not vistos:
             vistos = list(ORDEM_BLOCOS_PADRAO.split(","))
-        if "publicidade" not in vistos:
-            vistos.insert(0, "publicidade")
         if "link" not in vistos:
             vistos.append("link")
         return tuple(vistos)
@@ -593,7 +600,6 @@ class CanalDestino(models.Model):
             "identidade_remetente",
             "fuso_horario",
             "sub_id_padrao",
-            "texto_marca_foto",
             "ordem_blocos",
         ):
             valor = getattr(self, campo, None)
@@ -603,6 +609,8 @@ class CanalDestino(models.Model):
         erros = {}
         if not self.nome:
             erros["nome"] = "Informe um nome válido para o canal."
+        if self.excluido_em is not None and (self.ativo or not self.pausado):
+            erros["__all__"] = "Restaure o grupo pelo Hub antes de ativá-lo."
         if self.aceita_mercado_livre and not self.publico:
             erros["publico"] = "O Mercado Livre exige que canais de divulgação sejam públicos e abertos."
 
@@ -636,16 +644,19 @@ class CanalDestino(models.Model):
         bruto_blocos = (self.ordem_blocos or "").strip()
         if bruto_blocos:
             partes_b = [b.strip().lower() for b in bruto_blocos.split(",") if b.strip()]
+            partes_b = [
+                "categoria" if bloco == "publicidade" else bloco
+                for bloco in partes_b
+                if bloco != "aviso_comissao"
+            ]
             desconhecidos = [b for b in partes_b if b not in BLOCOS_LAYOUT_VALIDOS]
             if desconhecidos:
                 erros["ordem_blocos"] = (
                     f"Blocos inválidos: {', '.join(desconhecidos)}. "
                     f"Use apenas: {', '.join(BLOCOS_LAYOUT_VALIDOS)}."
                 )
-            elif "publicidade" not in partes_b or "link" not in partes_b:
-                erros["ordem_blocos"] = (
-                    "Os blocos 'publicidade' e 'link' são obrigatórios na ordem de layout."
-                )
+            elif "link" not in partes_b:
+                erros["ordem_blocos"] = "O bloco 'link' é obrigatório na ordem de layout."
             else:
                 unicos_b: list[str] = []
                 for b in partes_b:
@@ -949,6 +960,9 @@ class BuscaSalva(models.Model):
     nome = models.CharField(max_length=160, unique=True)
     plataforma = models.CharField(max_length=20, choices=Plataforma.choices, blank=True)
     categoria = models.CharField(max_length=160, blank=True)
+    categoria_radar = models.CharField(max_length=24, blank=True)
+    modo_revisao = models.BooleanField(default=True, help_text="Preserva a preferência ao pausar a busca.")
+    excluida_em = models.DateTimeField(null=True, blank=True, editable=False)
     termo = models.CharField("termo no título", max_length=160, blank=True)
     preco_maximo = models.DecimalField(
         "preço máximo (R$)", max_digits=12, decimal_places=2, null=True, blank=True,
@@ -1021,6 +1035,7 @@ class BuscaSalva(models.Model):
         null=True,
         blank=True,
     )
+    coleta_solicitada_em = models.DateTimeField(null=True, blank=True, editable=False)
 
     class Meta:
         verbose_name = "busca salva"
@@ -1048,19 +1063,29 @@ class BuscaSalva(models.Model):
             erros["auto_aprovar"] = (
                 "Marque também 'Abastecer fila automaticamente no motor' para usar a autoaprovação."
             )
-        if self.coletar_shopee_automaticamente and self.plataforma == Plataforma.MERCADO_LIVRE:
+        if self.coletar_shopee_automaticamente and self.plataforma not in {"", Plataforma.SHOPEE}:
             erros["coletar_shopee_automaticamente"] = (
                 "O garimpo automático da Shopee só pode ser ativado em buscas da Shopee ou multi-loja."
             )
         if erros:
             raise ValidationError(erros)
 
-    def resultados(self, *, agora=None):
+    def identificador_coleta_automatica(self, instante):
+        return f"auto-{self.plataforma or Plataforma.SHOPEE}-b{self.pk}-{int(instante.timestamp())}"
+
+    @property
+    def tem_coleta_remota(self):
+        return self.coletar_shopee_automaticamente or (
+            self.plataforma == Plataforma.MERCADO_LIVRE and bool(self.categoria_radar)
+        )
+
+    def resultados(self, *, agora=None, revalidar=None, preco_final=None):
+        """Na reserva, avalie somente o item da fila e seu cupom efetivo."""
+        if self.excluida_em is not None:
+            return Oferta.objects.none()
         criterios = {"ultima_coleta__isnull": False}
         for consulta, valor in (
             ("plataforma", self.plataforma),
-            ("categoria__iexact", self.categoria),
-            ("titulo__icontains", self.termo),
             ("posicao_atual__lte", self.posicao_maxima),
             ("subida__gte", self.subida_minima),
             ("taxa_comissao_atual__gte", self.comissao_minima_percentual),
@@ -1078,10 +1103,47 @@ class BuscaSalva(models.Model):
             .filter(**criterios)
             .order_by("preco_atual", "pk")
         )
+        if revalidar is not None:
+            qs = qs.filter(pk=revalidar.oferta_id)
+        filtros_locais = models.Q()
+        categoria = self.categoria or self.categoria_radar
+        if categoria:
+            filtros_locais &= models.Q(categoria__iexact=categoria)
+        if self.termo:
+            filtros_locais &= models.Q(titulo__icontains=self.termo)
+        # A página atual serve para descobrir ofertas. A fila preserva a consulta
+        # que encontrou o item, inclusive quando o termo não está no título.
+        descoberta_valida = (
+            revalidar is not None and self.coletar_shopee_automaticamente
+            and revalidar.oferta.plataforma == Plataforma.SHOPEE
+            and revalidar.busca_origem_id == self.pk
+            and revalidar.consulta_shopee == [self.termo, self.categoria]
+        )
+        if not descoberta_valida and self.coletar_shopee_automaticamente and self.ultima_coleta_remota_em:
+            instante_coleta = self.ultima_coleta_remota_em
+            coletas = ExecucaoColeta.objects.filter(
+                pk__in=(
+                    self.identificador_coleta_automatica(instante_coleta),
+                    f"auto-sh-b{self.pk}-{int(instante_coleta.timestamp())}",
+                ),
+                plataforma=Plataforma.SHOPEE,
+                estado=ExecucaoColeta.Estado.CONCLUIDA,
+                categoria_id=(self.categoria or self.termo or "Geral Shopee").strip(),
+            )
+            encontrados = models.Q(Exists(coletas.filter(ofertas_encontradas=OuterRef("pk")))) | models.Q(
+                Exists(Observacao.objects.filter(coleta__in=coletas, oferta_id=OuterRef("pk")))
+            )
+            # A pesquisa da Shopee também usa categoria e relevância, além do título.
+            qs = qs.filter(encontrados | (~models.Q(plataforma=Plataforma.SHOPEE) & filtros_locais))
+        elif not descoberta_valida:
+            qs = qs.filter(filtros_locais)
         if self.preco_maximo is None:
             return qs
         if not self.considerar_cupom_no_preco_maximo:
             return qs.filter(preco_atual__lte=self.preco_maximo)
+
+        if revalidar is not None and preco_final is not None:
+            return qs if preco_final <= self.preco_maximo else qs.none()
 
         instante = agora or timezone.now()
         existe_cupom_ativo = Cupom.objects.filter(ativo=True).exists()
@@ -1115,6 +1177,18 @@ class BuscaSalva(models.Model):
 
 
 class Publicacao(models.Model):
+    produto_revisado = models.JSONField(default=list, blank=True, editable=False)
+    consulta_shopee = models.JSONField(default=list, blank=True, editable=False)
+    busca_apenas_referencia = models.BooleanField(default=False, editable=False)
+    modo_cupom = models.CharField(
+        max_length=12, default="automatico", editable=False,
+        choices=[("automatico", "Automático"), ("nenhum", "Sem cupom"), ("especifico", "Específico")],
+    )
+    estilo_publicacao = models.CharField(max_length=24, blank=True, editable=False, choices=EstiloMensagemCanal.choices)
+    texto_padrao = models.TextField(blank=True, editable=False)
+    tentativa_id = models.UUIDField(null=True, blank=True, editable=False)
+    destino_aprovado = models.CharField(max_length=530, blank=True, editable=False)
+
     oferta = models.ForeignKey(Oferta, on_delete=models.CASCADE, related_name="publicacoes")
     canal = models.ForeignKey(
         CanalDestino,
@@ -1247,6 +1321,44 @@ class Publicacao(models.Model):
             ),
         ]
 
+    def reserva_corresponde(self, tentativa_id, instante):
+        return (
+            self.estado == EstadoPublicacao.ENVIO_INCERTO and not self.id_mensagem_externa
+            and self.envio_reservado_em == instante and self.tentativa_id == tentativa_id
+        )
+
+    @property
+    def destino_atual(self):
+        return f"{self.canal.tipo}:{self.canal.identificador_externo}"
+
+    def dados_produto(self, observacao):
+        oferta = self.oferta
+        return [
+            oferta.plataforma, oferta.vendedor_id, oferta.anuncio_id, oferta.variante,
+            oferta.titulo, observacao.titulo, str(observacao.preco_original or ""),
+        ]
+
+    def texto_protegido(self):
+        """Somente uma abertura editorial pode ser acrescentada ao corpo do servidor."""
+        from .curadoria import aviso_publicitario
+
+        aviso = aviso_publicitario(self.oferta.plataforma) + "\n\n"
+        padrao = self.texto_padrao.replace("\r\n", "\n")
+        texto = self.texto_mensagem.replace("\r\n", "\n")
+        if not padrao.startswith(aviso) or not texto.startswith(aviso):
+            return False
+        if self.link_afiliado_id:
+            links = re.findall(r"https?://[^\s]+", texto, flags=re.I)
+            if links != [self.link_afiliado.url_afiliado]:
+                return False
+        if texto == padrao:
+            return True
+        abertura, separador, corpo = texto[len(aviso):].partition("\n\n")
+        return bool(
+            separador and corpo == padrao[len(aviso):] and 0 < len(abertura) <= 120
+            and not re.search(r"[\r\n\d%$@:/]|https?|www\.|\w\.\w|cupom|desconto|preço|reais|grátis", abertura, re.I)
+        )
+
     @property
     def preco_efetivo(self) -> Decimal:
         return self.preco_final if self.preco_final is not None else self.preco_referencia
@@ -1309,15 +1421,13 @@ class Publicacao(models.Model):
                 )
             if not self.texto_mensagem:
                 erros["texto_mensagem"] = "Prepare a mensagem antes de aprovar ou publicar."
-            else:
-                if "publicidade" not in self.texto_mensagem.lower():
-                    erros["texto_mensagem"] = (
-                        "A mensagem deve conter a identificação explícita de publicidade."
-                    )
-                elif self.link_afiliado_id and self.link_afiliado.url_afiliado not in self.texto_mensagem:
-                    erros["texto_mensagem"] = (
-                        "A mensagem deve incluir o link oficial de afiliado vinculado a este canal."
-                    )
+            elif self.link_afiliado_id and self.link_afiliado.url_afiliado not in self.texto_mensagem:
+                erros["texto_mensagem"] = (
+                    "A mensagem deve incluir o link oficial de afiliado vinculado a este canal."
+                )
+
+        if self.estado == EstadoPublicacao.APROVADA and not self.texto_protegido():
+            erros["texto_mensagem"] = "Preserve os dados da oferta. Edite somente a abertura ou gere uma nova prévia."
 
         if self.estado == EstadoPublicacao.PUBLICADA and self.publicada_em is None:
             erros["publicada_em"] = "Registre o horário efetivo da publicação."
@@ -1339,10 +1449,13 @@ class ConfiguracaoMotor(models.Model):
     )
     motivo_pausa = models.CharField("motivo da pausa global", max_length=240, blank=True)
     atualizado_em = models.DateTimeField("atualizado em", auto_now=True)
+    servico_visto_em = models.DateTimeField(null=True, blank=True, editable=False)
+    servico_id = models.CharField(max_length=32, blank=True, editable=False)
 
     class Meta:
         verbose_name = "configuração global do motor"
         verbose_name_plural = "configuração global do motor"
+        permissions = [("operar_hub", "Pode operar o Achadinhos Hub")]
 
     def clean(self):
         super().clean()

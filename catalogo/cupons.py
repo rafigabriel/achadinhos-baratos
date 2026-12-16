@@ -135,6 +135,19 @@ def avaliar_cupom_em_oferta(
     )
 
 
+def calcular_cupom_publicacao(publicacao, observacao, agora):
+    """A escolha editorial acompanha a publicação até a reserva."""
+    bruto = observacao.preco
+    if publicacao.modo_cupom == "nenhum":
+        return CalculoCupom(None, bruto, bruto, Decimal("0.00"), False)
+    parametros = dict(preco_bruto=bruto, categoria_atual=observacao.categoria, agora=agora)
+    if publicacao.modo_cupom == "especifico":
+        if not publicacao.cupom_id:
+            return CalculoCupom(None, bruto, bruto, Decimal("0.00"), False, "Cupom selecionado removido.")
+        return avaliar_cupom_em_oferta(publicacao.cupom, publicacao.oferta, **parametros)
+    return selecionar_melhor_cupom(publicacao.oferta, cupom_preferido=publicacao.cupom, **parametros)
+
+
 def selecionar_melhor_cupom(
     oferta: Oferta,
     *,

@@ -20,6 +20,9 @@ from .models import CanalDestino, ContaAfiliado, ExecucaoColeta, Oferta, OrigemL
 from .servicos import registrar_link_afiliado, registrar_observacao
 
 
+MAX_PAGINAS_COLETA_SHOPEE = 3
+
+
 @dataclass(frozen=True)
 class ResultadoExecucao:
     novas: int
@@ -200,6 +203,8 @@ def executar_coleta_shopee(
     categoria_destino: str = "",
     sort_type: int = 2,
     limite: int = 10,
+    primeira_pagina: int = 1,
+    max_paginas: int = 1,
     preco_maximo: Decimal | None = None,
     comissao_minima_pct: Decimal | None = None,
     canais_para_link: list[CanalDestino] | None = None,
@@ -214,6 +219,10 @@ def executar_coleta_shopee(
     _validar_coleta_id(coleta_id)
     if type(limite) is not int or not 1 <= limite <= 50:
         raise ValidationError("O limite da coleta na Shopee deve ser um inteiro entre 1 e 50.")
+    if type(primeira_pagina) is not int or primeira_pagina < 1:
+        raise ValidationError("A primeira página da coleta deve ser um inteiro positivo.")
+    if type(max_paginas) is not int or not 1 <= max_paginas <= MAX_PAGINAS_COLETA_SHOPEE:
+        raise ValidationError("A coleta pode percorrer de uma a três páginas por rodada.")
 
     cat_rotulo = (categoria_destino or keyword or "Geral Shopee").strip()[:160] or "Geral Shopee"
 
@@ -240,18 +249,28 @@ def executar_coleta_shopee(
 
     try:
         observado_em = agora or timezone.now()
-        lote = buscar_ofertas_shopee(
-            observado_em=observado_em,
-            keyword=keyword,
-            categoria_destino=cat_rotulo,
-            sort_type=sort_type,
-            limite=limite,
-            preco_maximo=preco_maximo,
-            comissao_minima_pct=comissao_minima_pct,
-            app_id=app_id,
-            secret=secret,
-            transporte=transporte,
-        )
+        registros = {}
+        itens_ignorados = []
+        proxima_pagina = primeira_pagina
+        for pagina in range(primeira_pagina, primeira_pagina + max_paginas):
+            try:
+                lote = buscar_ofertas_shopee(
+                    observado_em=observado_em, keyword=keyword, categoria_destino=cat_rotulo,
+                    sort_type=sort_type, limite=limite, pagina=pagina, preco_maximo=preco_maximo,
+                    comissao_minima_pct=comissao_minima_pct, app_id=app_id, secret=secret, transporte=transporte,
+                )
+            except ErroShopee as erro:
+                if pagina == primeira_pagina:
+                    raise
+                itens_ignorados.append(f"A página {pagina} será consultada na próxima rodada: {erro}")
+                break
+            itens_ignorados.extend(lote.ignorados)
+            for dados in lote.registros:
+                chave = (dados["anuncio_id"], dados["vendedor_id"], dados["variante"])
+                registros.setdefault(chave, dados)
+            proxima_pagina = pagina + 1 if lote.tem_proxima_pagina else 1
+            if not lote.tem_proxima_pagina:
+                break
 
         canais_validos = [
             c for c in (canais_para_link or []) if c.ativo and c.aceita_plataforma(Plataforma.SHOPEE)
@@ -260,7 +279,7 @@ def executar_coleta_shopee(
         # Se não estiver simulando e houver canais pedindo link automático, pré-gera os shortLinks fora do lock do SQLite
         links_pre_gerados: dict[tuple[str, str, int], tuple[str, str]] = {}
         if not simular and canais_validos:
-            for dados in lote.registros:
+            for dados in registros.values():
                 chave_of = (dados["anuncio_id"], dados["vendedor_id"])
                 oferta_exist = Oferta.objects.filter(
                     plataforma=Plataforma.SHOPEE,
@@ -277,13 +296,13 @@ def executar_coleta_shopee(
                         limpa = re.sub(r"[^a-zA-Z0-9]", "", etiqueta_busca)[:50]
                         if limpa and limpa != sub_canal:
                             subs.append(limpa)
-                    curto = gerar_link_curto_shopee(
-                        dados["url"],
-                        sub_ids=subs,
-                        app_id=app_id,
-                        secret=secret,
-                        transporte=transporte,
-                    )
+                    try:
+                        curto = gerar_link_curto_shopee(
+                            dados["url"], sub_ids=subs, app_id=app_id, secret=secret, transporte=transporte,
+                        )
+                    except ErroShopee:
+                        itens_ignorados.append(f"Sem link de afiliado para o anúncio {dados['anuncio_id']} no canal {canal.pk}.")
+                        continue
                     links_pre_gerados[(*chave_of, canal.pk)] = (curto, sub_canal)
 
         with transaction.atomic():
@@ -295,9 +314,13 @@ def executar_coleta_shopee(
             novas = 0
             links_criados = 0
             conta_sh = garantir_conta_shopee_ativa() if links_pre_gerados else None
+            ofertas_encontradas = set()
 
-            for dados in lote.registros:
-                observacao, criada = registrar_observacao(**{**dados, "observado_em": observado_em})
+            for dados in registros.values():
+                observacao, criada = registrar_observacao(
+                    **{**dados, "observado_em": observado_em}, preservar_categoria_em_duplicata=True,
+                )
+                ofertas_encontradas.add(observacao.oferta_id)
                 if criada:
                     novas += 1
                     if not simular:
@@ -326,21 +349,26 @@ def executar_coleta_shopee(
 
             resultado = ResultadoExecucao(
                 novas=novas,
-                existentes=len(lote.registros) - novas,
-                ignorados=list(lote.ignorados),
+                existentes=len(registros) - novas,
+                ignorados=itens_ignorados,
                 links_gerados=links_criados,
             )
             if simular:
                 transaction.set_rollback(True)
             else:
+                execucao.ofertas_encontradas.set(ofertas_encontradas)
                 execucao.estado = ExecucaoColeta.Estado.CONCLUIDA
                 execucao.concluida_em = timezone.now()
                 execucao.novas = resultado.novas
                 execucao.existentes = resultado.existentes
                 execucao.ignorados = resultado.ignorados
                 execucao.erro = ""
+                execucao.proxima_pagina_shopee = proxima_pagina
                 execucao.save(
-                    update_fields=["estado", "concluida_em", "novas", "existentes", "ignorados", "erro"]
+                    update_fields=[
+                        "estado", "concluida_em", "novas", "existentes", "ignorados", "erro",
+                        "proxima_pagina_shopee",
+                    ]
                 )
         return resultado
     except (ErroShopee, ValidationError) as erro:

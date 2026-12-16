@@ -1,0 +1,11 @@
+{% extends 'catalogo/hub/base_hub.html' %}
+{% block title %}Entrar{% endblock %}
+{% block page_title %}Entre no Achadinhos{% endblock %}
+{% block content %}
+<form method="post" class="hub-card hub-form" action="{% url 'hub_login' %}">
+  {% csrf_token %}
+  {{ form.as_div }}
+  <input type="hidden" name="next" value="{{ next }}">
+  <button class="btn btn-primary">Entrar</button>
+</form>
+{% endblock %}

@@ -323,7 +323,7 @@ function renderizarCanais() {
     chk.type = "checkbox";
     chk.name = "canal_destino";
     chk.value = String(c.id);
-    chk.checked = compativel;
+    chk.checked = false;
     chk.disabled = !compativel;
 
     const txt = document.createElement("span");
@@ -434,6 +434,16 @@ async function enviarCaptura(aprovarDireto) {
   const canaisMarcados = Array.from(
     document.querySelectorAll('input[name="canal_destino"]:checked')
   ).map((c) => Number(c.value));
+
+  if (!canaisMarcados.length) {
+    mostrarResultado(false, "Escolha pelo menos um grupo para a oferta.");
+    return;
+  }
+  if (canaisMarcados.length > 1) {
+    const grupos = ESTADO.canais.filter((c) => canaisMarcados.includes(Number(c.id)));
+    const acao = aprovarDireto ? "Aprovar" : "Enviar para revisão";
+    if (!window.confirm(`${acao} em ${grupos.length} grupos?\n${grupos.map((c) => c.nome).join("\n")}`)) return;
+  }
 
   const payload = {
     plataforma: ESTADO.plataformaDetectada,

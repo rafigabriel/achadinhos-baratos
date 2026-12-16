@@ -49,6 +49,14 @@ A edição direta de observações passadas permanece bloqueada no painel: impor
 3. Se quiser que o motor reponha sozinho uma fila vazia a partir desta busca, marque **Abastecer fila automaticamente no motor** (e opcionalmente **Autoaprovar candidatos sem pendências**, que só aprova ofertas frescas, com link oficial ativo daquele canal e fora da janela de repetição).
 4. Salve. Na linha da busca, clique em **Ver resultados**. A prévia mostra o preço, o ranking, a variação de posição, a data da última coleta, a situação do **Link oficial** e o botão **Enviar à curadoria** (ou **Abrir revisão**, se já estiver na fila).
 
+## Capturar e preparar ofertas no Hub
+
+Escolha o grupo em cada captura. Na extensão, confira a lista antes de confirmar vários destinos. A captura entra em revisão quando você não escolhe aprovação direta. Uma busca automática preserva os rascunhos manuais e os descartes. Pausar a busca ou retirar o grupo bloqueia os envios pendentes daquela regra.
+
+Em **Editar mensagem**, escolha o estilo e o cupom. **Automático** recalcula o melhor desconto aplicável. **Sem cupom** mantém o preço cheio. Um código específico inválido exige nova escolha. **Sugerir outro texto** gera uma prévia válida por 30 minutos e pode consultar o Gemini. O preço anterior vem da observação registrada. Ajuste a abertura opcional e confira a mensagem. Só ao salvar ou aprovar a prévia o sistema aplica as mudanças. Salvar um rascunho devolve a oferta à revisão.
+
+**Aprovar para a fila** permite envio posterior pelo motor. **Aprovar e enviar agora** respeita pausas, horários e limites. Se o envio imediato for recusado, o item que estava em revisão continua em revisão. Em caso de dúvida sobre a entrega, confira o grupo antes de qualquer nova tentativa.
+
 ## Revisar na fila de curadoria e publicar (WhatsApp e Telegram)
 
 1. Abra **Publicações** (ou clique em **Enviar à curadoria** a partir da prévia da busca salva).
@@ -56,12 +64,12 @@ A edição direta de observações passadas permanece bloqueada no painel: impor
    - horário, validade (padrão de **6 horas** em `ACHADINHOS_VALIDADE_OBSERVACAO_HORAS`, ou em minutos via `ACHADINHOS_VALIDADE_OBSERVACAO_MINUTOS`), estoque e elegibilidade confirmada na última coleta — com atalho **Registrar nova conferência de preço** caso a última observação tenha vencido;
    - quantidade de dias distintos observados nos últimos 30 dias e a **mediana diária** (só anuncia queda histórica no texto quando houver pelo menos **7 dias distintos** observados);
    - eventuais pendências que travam o envio (observação vencida ou com data futura, falta de link oficial ativo para o canal, elegibilidade não confirmada, variante sem estoque ou **quarentena de 72 horas** sem nova queda mínima de 10% — contando inclusive publicações anteriores já marcadas como expiradas).
-3. Revise ou ajuste **Mensagem preparada**. O sistema exige que o texto mantenha a identificação de `Publicidade` e o link oficial vinculado ao canal. Use **Regerar mensagem padrão** se tiver atualizado o preço ou o link da oferta.
+3. Revise **Mensagem preparada**. Preserve a identificação publicitária, o produto, os preços, o cupom e o link oficial vinculado ao canal. Use **Regerar mensagem padrão** se tiver atualizado o preço ou o link da oferta.
 4. Clique em **Aprovar publicação**. Se uma nova coleta registrar mudança de preço (alta ou queda), desenquadrar a oferta na busca de origem ou se a validade da conferência vencer antes do envio, o sistema atualiza a prévia e devolve automaticamente o item para **Em revisão**.
 5. Para publicar:
    - **WhatsApp ou compartilhamento assistido:** clique em **Copiar mensagem**, envie pelo aplicativo e clique em **Confirmar publicação manual / WhatsApp** para registrar o horário e ativar a janela de 72h.
    - **Telegram automático:** com o `@seu_canal` preenchido no canal de destino e o token definido em `ACHADINHOS_TELEGRAM_TOKEN`, clique em **Publicar no Telegram**. O sistema grava uma reserva durável antes da chamada HTTP e salva o `message_id` confirmado para impedir envio duplicado.
-   - **Recuperação de envio incerto:** se o processo for interrompido, a rede cair ou ocorrer *timeout* durante o disparo ao Telegram, a publicação fica retida em **Envio incerto (conferir no canal)**. Confira visualmente o canal: pelo painel, use **Confirmar que saiu no canal** (informando opcionalmente o `message_id`) ou **Não saiu no canal (liberar reenvio)**; pelo terminal, após aguardar ao menos 2 minutos, você também pode usar `python manage.py conciliar_telegram <id> --mensagem-id <msg_id>` ou `--confirmar-ausencia`.
+   - **Recuperação de envio incerto:** se o processo for interrompido, a rede cair ou ocorrer *timeout* durante o disparo ao Telegram, a publicação fica retida em **Envio incerto (conferir no canal)**. Aguarde ao menos dois minutos e o fim da chamada. Confira visualmente o canal e, pelo painel, use **Confirmar que saiu no canal** (informando opcionalmente o `message_id`) ou **Não saiu no canal (liberar reenvio)**. Pelo terminal, você também pode usar `python manage.py conciliar_telegram <id> --mensagem-id <msg_id>` ou `--confirmar-ausencia`.
 6. Quando uma promoção publicada acabar, abra a publicação e use **Marcar como expirada** (ou **Encerrar e atualizar no Telegram**, que edita a mensagem publicada acrescentando `[OFERTA ENCERRADA]`). Para recusar uma oferta ainda em análise, registre o motivo e clique em **Descartar oferta**.
 
 ## Simular a fila do motor de horários

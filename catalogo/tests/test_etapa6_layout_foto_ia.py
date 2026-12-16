@@ -8,7 +8,7 @@ from django.core.exceptions import ValidationError
 from django.test import TestCase
 from PIL import Image
 
-from catalogo.apresentacao import carimbar_imagem_canal, gerar_gancho_oferta
+from catalogo.apresentacao import gerar_gancho_oferta, normalizar_imagem_oferta
 from catalogo.models import (
     CanalDestino,
     ContaAfiliado,
@@ -115,7 +115,8 @@ class Etapa6LayoutFotoIATests(TestCase):
             canal=self.canal_destaque,
             criada_em=self.base_em,
         )
-        self.assertIn("Publicidade · Casa e segurança", pub_sem_cupom.texto_mensagem)
+        self.assertIn("Casa e segurança", pub_sem_cupom.texto_mensagem)
+        self.assertIn("Publicidade", pub_sem_cupom.texto_mensagem)
         self.assertIn("Mais segurança pra sua casa", pub_sem_cupom.texto_mensagem)
         self.assertNotIn("De R$", pub_sem_cupom.texto_mensagem)
         self.assertIn("Por R$ 89,90", pub_sem_cupom.texto_mensagem)
@@ -133,14 +134,17 @@ class Etapa6LayoutFotoIATests(TestCase):
         self.assertIn("De R$ 89,90\nPor R$ 79,90", pub_atualizada.texto_mensagem)
         self.assertIn("Use o cupom: SEG10", pub_atualizada.texto_mensagem)
 
-        # Validação do canal impede remover blocos obrigatórios 'publicidade' ou 'link'
-        canal_invalido = CanalDestino(
-            nome="Sem Publicidade",
+        # A categoria é opcional e layouts antigos podem incluir o bloco de comissão removido.
+        canal_sem_categoria = CanalDestino(
+            nome="Sem categoria",
             tipo=TipoCanal.TELEGRAM,
-            ordem_blocos="gancho,titulo,preco,link",
+            ordem_blocos="gancho,titulo,preco,link,aviso_comissao",
         )
+        canal_sem_categoria.full_clean()
+        self.assertEqual(canal_sem_categoria.blocos_layout_efetivos(), ("gancho", "titulo", "preco", "link"))
+        canal_sem_categoria.ordem_blocos = "gancho,titulo,preco"
         with self.assertRaises(ValidationError) as ctx:
-            canal_invalido.full_clean()
+            canal_sem_categoria.full_clean()
         self.assertIn("ordem_blocos", ctx.exception.message_dict)
 
     def test_gancho_ia_bloqueia_alucinacao_de_preco_e_faz_fallback_em_erro(self):
@@ -151,7 +155,7 @@ class Etapa6LayoutFotoIATests(TestCase):
             )
 
         gancho_ok = gerar_gancho_oferta(
-            titulo="Câmera Wi-Fi",
+            titulo="Câmera Wi-Fi com visão noturna",
             categoria="Segurança",
             usar_ia=True,
             api_key="chave_falsa",
@@ -191,11 +195,11 @@ class Etapa6LayoutFotoIATests(TestCase):
         )
         self.assertTrue(len(gancho_offline) > 10)
 
-    def test_carimbo_pillow_sendphoto_no_motor_editcaption_e_fallback_texto(self):
+    def test_foto_sem_carimbo_no_motor_editcaption_e_fallback_texto(self):
         png_origem = _gerar_png_teste((230, 230, 230))
-        jpeg_carimbado = carimbar_imagem_canal(png_origem, marca="@BeneBenito", aplicar_carimbo=True)
-        self.assertTrue(jpeg_carimbado.startswith(b"\xff\xd8"))
-        with Image.open(io.BytesIO(jpeg_carimbado)) as img_out:
+        jpeg_normalizado = normalizar_imagem_oferta(png_origem)
+        self.assertTrue(jpeg_normalizado.startswith(b"\xff\xd8"))
+        with Image.open(io.BytesIO(jpeg_normalizado)) as img_out:
             self.assertEqual(img_out.format, "JPEG")
             self.assertEqual(img_out.size, (500, 500))
 
@@ -231,6 +235,7 @@ class Etapa6LayoutFotoIATests(TestCase):
         self.assertIn("multipart/form-data", requisicoes_tg[0][1])
         # Prévia e legenda entregue no sendPhoto são idênticas
         self.assertIn(texto_previa.encode("utf-8"), requisicoes_tg[0][2])
+        self.assertIn(jpeg_normalizado, requisicoes_tg[0][2])
 
         # Ao encerrar uma publicação que saiu com foto, o sistema usa editMessageCaption
         encerrar_publicacao(

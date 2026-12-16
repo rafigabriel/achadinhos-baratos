@@ -1,5 +1,6 @@
 import hashlib
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import patch
@@ -20,6 +21,7 @@ from catalogo.models import (
     CanalDestino,
     EscopoQuarentena,
     EstadoPublicacao,
+    ExecucaoColeta,
     LinkAfiliado,
     Oferta,
     OrdenacaoColetaShopee,
@@ -28,7 +30,7 @@ from catalogo.models import (
     Publicacao,
     TipoCanal,
 )
-from catalogo.motor import executar_ciclo_motor
+from catalogo.motor import abastecer_fila_pelas_buscas, coletar_fontes_automaticas_do_motor, executar_ciclo_motor
 
 
 class _RespostaTelegramOk:
@@ -233,6 +235,82 @@ class ShopeeEtapa4Tests(TestCase):
         )
         self.assertEqual(curto, "https://s.shopee.com.br/curto_BeneBenito")
 
+    def test_busca_repoe_fila_com_paginas_seguintes_e_guarda_o_progresso(self):
+        grupo = CanalDestino.objects.create(
+            nome="Ofertas Pet", tipo=TipoCanal.TELEGRAM, identificador_externo="@ofertas_pet",
+            aceita_shopee=True, limite_diario=10, permitir_republicacao_queda=False,
+        )
+        busca = BuscaSalva.objects.create(
+            nome="Pet", plataforma=Plataforma.SHOPEE, termo="produtos pet", canal_destino=grupo,
+            abastecer_fila=True, auto_aprovar=True, coletar_shopee_automaticamente=True,
+            intervalo_coleta_minutos=10, preco_maximo=Decimal("50"), comissao_minima_percentual=Decimal("10"),
+        )
+        antiga = Oferta.objects.create(
+            plataforma=Plataforma.SHOPEE, vendedor_id="77", anuncio_id="1001", variante="padrao",
+            titulo="Pote para cachorro", categoria="Pet", url="https://shopee.com.br/product/77/1001",
+        )
+        Publicacao.objects.create(
+            oferta=antiga, canal=grupo, estado=EstadoPublicacao.PUBLICADA,
+            preco_referencia=Decimal("30"), publicada_em=self.dia1 - timedelta(hours=1),
+        )
+        paginas = []
+
+        def transporte(query, variables=None):
+            if "generateShortLink" in query:
+                item = re.search(r"/product/77/(\d+)", query).group(1)
+                return {"data": {"generateShortLink": {"shortLink": f"https://s.shopee.com.br/pet{item}"}}}
+            pagina = int(re.search(r"page: (\d+)", query).group(1))
+            paginas.append(pagina)
+            self.assertIn('keyword: "produtos pet"', query)
+            itens = {1: [1001], 2: [1001, 2002], 3: [1001], 4: [3003]}[pagina]
+            return {"data": {"productOfferV2": {
+                "nodes": [
+                    {"itemId": item, "shopId": 77, "productName": f"Acessório {item}",
+                     "priceMin": "30.00", "commissionRate": "0.12"}
+                    for item in itens
+                ],
+                "pageInfo": {"hasNextPage": pagina < 4},
+            }}}
+
+        coletar_fontes_automaticas_do_motor(agora=self.dia1, transporte_shopee=transporte)
+        abastecer_fila_pelas_buscas(agora=self.dia1)
+        self.assertEqual(paginas, [1, 2, 3])
+        coleta = ExecucaoColeta.objects.get(pk=busca.identificador_coleta_automatica(self.dia1))
+        self.assertEqual(coleta.proxima_pagina_shopee, 4)
+        self.assertEqual(coleta.ofertas_encontradas.count(), 2)
+        self.assertEqual(
+            list(Publicacao.objects.filter(estado=EstadoPublicacao.APROVADA).values_list("oferta__anuncio_id", flat=True)),
+            ["2002"],
+        )
+        self.assertEqual(Oferta.objects.get(anuncio_id="2002").observacoes.get().posicao, 17)
+
+        rodada = self.dia1 + timedelta(minutes=10)
+        coletar_fontes_automaticas_do_motor(agora=rodada, transporte_shopee=transporte)
+        abastecer_fila_pelas_buscas(agora=rodada)
+        self.assertEqual(paginas, [1, 2, 3, 4])
+        self.assertEqual(ExecucaoColeta.objects.get(pk=busca.identificador_coleta_automatica(rodada)).proxima_pagina_shopee, 1)
+        self.assertEqual(Publicacao.objects.filter(estado=EstadoPublicacao.APROVADA).count(), 2)
+
+    def test_falha_na_pagina_seguinte_preserva_ofertas_e_pagina_para_retomada(self):
+        def transporte(query):
+            if "page: 2" in query:
+                raise ErroShopee("Falha temporária na API.")
+            return {"data": {"productOfferV2": {
+                "nodes": [{
+                    "itemId": 1001, "shopId": 77, "productName": "Pote para cachorro",
+                    "priceMin": "30.00", "commissionRate": "0.12",
+                }],
+                "pageInfo": {"hasNextPage": True},
+            }}}
+
+        resultado = executar_coleta_shopee(
+            coleta_id="pet-teste", keyword="pet", agora=self.dia1, max_paginas=3, transporte=transporte,
+        )
+        coleta = ExecucaoColeta.objects.get(pk="pet-teste")
+        self.assertEqual(resultado.novas, 1)
+        self.assertEqual(coleta.ofertas_encontradas.count(), 1)
+        self.assertEqual(coleta.proxima_pagina_shopee, 2)
+
     def test_ciclo_autonomo_2_dias_com_catalogo_e_fila_vazios_em_2_grupos(self):
         """Critério de aceite da Etapa 4: catálogo e fila vazios -> 2 dias seguidos sem ação manual."""
         self.assertEqual(Oferta.objects.count(), 0)
@@ -273,7 +351,7 @@ class ShopeeEtapa4Tests(TestCase):
             nome="Shopee Casa até R$ 100",
             plataforma=Plataforma.SHOPEE,
             categoria="Casa e cozinha",
-            termo="Inox",
+            termo="produtos para cozinha",
             preco_maximo=Decimal("100.00"),
             comissao_minima_percentual=Decimal("8.00"),
             apenas_disponiveis=True,
@@ -291,6 +369,7 @@ class ShopeeEtapa4Tests(TestCase):
 
         def transporte_shopee_2_dias(query, variables=None):
             if "productOfferV2" in query:
+                self.assertIn('keyword: "produtos para cozinha"', query)
                 if rodada_api["dia"] == 1:
                     nodos = [
                         {

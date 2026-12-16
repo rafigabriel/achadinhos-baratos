@@ -8,7 +8,7 @@
 
 - **Propósito:** HUB pessoal completo de curadoria, copywriting com IA e disparo automático 24h de ofertas de afiliado (**100% para uso próprio**, sem multi-tenant, sem planos/cobrança e **sem escopo SaaS**) com foco principal em **WhatsApp** (grupos e canais) e **Telegram**.
 - **Stack tecnológica:**
-  - **Backend & Web Hub:** Python 3.12 (`.venv`), Django 5.2, SQLite local (`achadinhos.sqlite3` com `transaction_mode="IMMEDIATE"`), `Pillow` (marca d'água `@canal` nas fotos) e Design System próprio responsivo (`/hub/`, Dark/Light theme, Fetch/AJAX sem build externo frágil).
+  - **Backend & Web Hub:** Python 3.12 (`.venv`), Django 5.2, SQLite local (`achadinhos.sqlite3` com `transaction_mode="IMMEDIATE"`), `Pillow` (normalização das fotos do produto) e Design System próprio responsivo (`/hub/`, Dark/Light theme, Fetch/AJAX sem build externo frágil).
   - **IA de Copywriting:** Google Gemini API (`gemini-2.5-flash` via `ACHADINHOS_GEMINI_API_KEY`, com `thinkingBudget: 0` e saída JSON auditada).
   - **Ponte Local de WhatsApp (Zero Docker):** Sidecar Node.js (`whatsapp_bridge/server.js`) com `@whiskeysockets/baileys` escutando em `127.0.0.1:3001`, pareamento via QR Code direto na interface web do Hub e sessão salva em `.whatsapp_session/` (ignorada no Git).
   - **Captura no Navegador:** Extensão Chrome **Manifest V3** (`extensao_chrome/`, zero dependências externas) com extração de preço atual, preço riscado (`De`), foto, categoria, cupom e atalho para o Hub.
@@ -17,7 +17,7 @@
   2. **Desconto oficial informado pela própria plataforma** (`priceDiscountRate` da Shopee Open API convertido em `Observacao.preco_original`, ou preço riscado oficial extraído da vitrine do Mercado Livre/Shopee);
   3. **Cupom elegível e vigente** calculado com precisão exata em `Decimal` e revalidado no segundo exato do disparo.
 - **Conformidade e Segurança:**
-  - Toda mensagem contém aviso de variação de preço/estoque e identificação de `Publicidade` (posicionada discretamente no rodapé nos templates de alta conversão para não poluir o gancho de abertura) + link oficial ativo para aquele canal.
+  - Toda mensagem contém o link oficial ativo para aquele canal. Os modelos de alta conversão também incluem o aviso de variação de preço e estoque.
   - Canais habilitados para Mercado Livre exigem `publico=True`.
   - Nenhum segredo ou sessão de WhatsApp vai para o banco ou Git (`.env` e `.whatsapp_session/` ficam fora do versionamento).
 
@@ -48,12 +48,12 @@
 4. **Automação de WhatsApp & Telegram no Motor 24h (`whatsapp_bridge/`, `catalogo/whatsapp.py`, `telegram.py`, `motor.py`, `servicos.py`):**
    - `whatsapp_bridge/server.js` (Node.js + Baileys em `127.0.0.1:3001`) expõe `/status`, `/connect`, `/logout`, `/chats` (lista grupos `@g.us`), `/send-media`, `/send-text` e `/edit-text`, simulando presença humana (`composing` + atraso `1.1s–2.4s`) antes de cada post.
    - `catalogo/whatsapp.py` diferencia **falha definitiva** (ex.: ponte desligada `ConnectionRefusedError` `10061` antes de conectar → mantém publicação `APROVADA` sem travar!) de **falha incerta** (timeout após envio → retém em `ENVIO_INCERTO` para evitar duplicidade no grupo).
-   - **Cadência Anti-Ban compartilhada por chip:** canais `whatsapp` com `envio_automatico_whatsapp=True` compartilham automaticamente o remetente `whatsapp:padrao` (ou `identidade_remetente` customizada), com intervalo recomendado de 3–5 min + jitter determinístico `SHA-256`, foto carimbada via `Pillow` e reserva durável `transaction.atomic(durable=True)`.
+   - **Cadência Anti-Ban compartilhada por chip:** canais `whatsapp` com `envio_automatico_whatsapp=True` compartilham automaticamente o remetente `whatsapp:padrao` (ou `identidade_remetente` customizada), com intervalo recomendado de 3–5 min + jitter determinístico `SHA-256`, foto do produto normalizada via `Pillow` e reserva durável `transaction.atomic(durable=True)`.
 
 5. **Achadinhos Hub Web (`/hub/` — Central do Afiliado em `catalogo/views_hub.py`):**
    - **Visão Geral (`/hub/`):** KPIs do dia, progresso da cota diária por grupo, próximos disparos planejados e controle 1-clique do Motor 24h.
    - **Garimpar Ofertas (`/hub/garimpo/`):** garimpo interativo ao vivo na Shopee com filtros editáveis (nicho, ordenação, teto `R$`, comissão mín. `%`, ganho estimado `R$/venda`), envio em 1 clique para a fila, botão **Salvar Filtro no Piloto 24h**, Radar Top 20 ML e captura manual.
-   - **Fila & Estúdio de Copy IA (`/hub/fila/`):** modal com **simulação em tempo real da bolha do WhatsApp** (foto + selo `@canal` + Markdown), edição do `Preço "De" Riscado`, seletor de template/cupom e botão **✨ Gerar Nova Copy com Gemini IA**.
+   - **Fila & Estúdio de Copy IA (`/hub/fila/`):** modal com **simulação em tempo real da bolha do WhatsApp** (foto do produto e Markdown), edição do `Preço "De" Riscado`, seletor de template/cupom e botão **✨ Gerar Nova Copy com Gemini IA**.
    - **Canais & WhatsApp (`/hub/canais/`):** leitura do QR Code ao vivo, botão de carregar grupos do aparelho pareado em dropdown, botão de mensagem de teste e configuração simples de janelas/cadência.
    - **Cupons & Piloto 24h (`/hub/automacao/`):** criação rápida de cupons e controle das `BuscaSalva` automáticas.
    - **Métricas & Ganhos (`/hub/metricas/`):** funil de envios por grupo/loja/categoria, comissão média e rastreio de `Sub_ids` pronto para conciliação de vendas.

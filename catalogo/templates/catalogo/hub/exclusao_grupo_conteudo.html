@@ -1,0 +1,56 @@
+<div class="hub-stack" data-conteudo-exclusao-grupo>
+  <p class="hub-help">Os posts que aguardam envio para <strong>{{ grupo.nome }}</strong> serão retirados da fila.</p>
+  {% if buscas_afetadas %}
+    <section aria-labelledby="buscas-afetadas">
+      <h3 id="buscas-afetadas" class="hub-card-title">Buscas vinculadas</h3>
+      {% if grupos_substitutos %}
+        <p class="hub-help">Se você excluir sem escolher um substituto, estes serão os destinos restantes.</p>
+      {% endif %}
+      <ul class="hub-list">
+        {% for busca in buscas_afetadas %}
+          <li>
+            <strong>{{ busca.nome }}</strong>
+            {% if busca.outros_grupos %}
+              <p class="hub-help">Continua vinculada a {% for destino in busca.outros_grupos %}{{ destino.nome }}{% if destino.pausado %} (pausado){% endif %}{% if not forloop.last %}, {% endif %}{% endfor %}.</p>
+            {% else %}
+              <span class="badge badge-warn">Ficará sem destino</span>
+              {% if not grupos_substitutos %}<p class="hub-help"><a href="{% url 'hub_editar_busca' busca.id %}#configurar-buscas">Edite a busca</a> para escolher outro grupo antes de publicar.</p>{% endif %}
+            {% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </section>
+  {% else %}
+    <p class="hub-help">Nenhuma busca automática usa este grupo.</p>
+  {% endif %}
+  <form class="hub-form" method="post" action="{% url 'hub_acao_post' %}">
+    {% csrf_token %}
+    <input type="hidden" name="acao" value="excluir_grupo">
+    <input type="hidden" name="canal_id" value="{{ grupo.pk }}">
+    <input type="hidden" name="confirmacao" value="{{ confirmacao }}">
+    {% if em_dialogo %}<input type="hidden" name="em_dialogo" value="1">{% endif %}
+    <input type="hidden" name="next" value="{% url 'hub_canais' %}">
+    {% if grupos_substitutos %}
+      <div>
+        <label for="grupo-substituto">Grupo substituto</label>
+        <select id="grupo-substituto" name="grupo_substituto" aria-describedby="substituto-ajuda">
+          <option value="">Excluir sem substituir</option>
+          {% for destino in grupos_substitutos %}
+            <option value="{{ destino.pk }}">{{ destino.nome }}{% if destino.pausado %} (pausado){% endif %}</option>
+          {% endfor %}
+        </select>
+        <p id="substituto-ajuda" class="hub-help">A troca vale para todas as buscas listadas. Os demais grupos de cada busca continuam vinculados.</p>
+      </div>
+    {% elif buscas_afetadas %}
+      <p class="hub-help">Nenhum grupo disponível atende a todas as buscas vinculadas.</p>
+    {% endif %}
+    <div class="hub-actions hub-confirm-actions">
+      {% if em_dialogo %}
+        <button class="btn" type="button" data-cancelar-exclusao-grupo>Cancelar</button>
+      {% else %}
+        <a class="btn" href="{% url 'hub_canais' %}#lista-grupos">Cancelar</a>
+      {% endif %}
+      <button class="btn btn-danger" type="submit">Excluir grupo</button>
+    </div>
+  </form>
+</div>

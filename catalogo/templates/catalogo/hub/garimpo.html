@@ -1,46 +1,41 @@
 {% extends "catalogo/hub/base_hub.html" %}
-{% block title %}Garimpar Ofertas{% endblock %}
-{% block page_title %}Garimpar Ofertas · Shopee &amp; Mercado Livre{% endblock %}
-{% block page_subtitle %}Pesquise ofertas reais com comissão ativa, filtre do seu jeito e envie para a fila com copy IA em 1 clique.{% endblock %}
+{% block title %}Ofertas{% endblock %}
+{% block page_title %}Ofertas{% endblock %}
+{% block page_subtitle %}Busque produtos ou adicione uma oferta pelo link.{% endblock %}
 
 {% block content %}
-<div class="hub-tabs">
-  <a href="?aba=shopee" class="{% if aba == 'shopee' %}active{% endif %}">🧡 Garimpar Shopee (API Ao Vivo)</a>
-  <a href="?aba=radar_ml" class="{% if aba == 'radar_ml' %}active{% endif %}">💛 Radar Top 20 Mercado Livre</a>
-  <a href="?aba=manual" class="{% if aba == 'manual' %}active{% endif %}">➕ Captura Manual / Link</a>
-</div>
+{% include 'catalogo/hub/abas_ofertas.html' %}
 
 {% if aba == 'shopee' %}
   <section class="hub-card" style="margin-bottom:22px;">
     <div class="hub-card-header">
-      <h2 class="hub-card-title">🔍 Filtros de Garimpo na Shopee</h2>
-      <span class="badge badge-shopee">Emite link s.shopee.com.br + Sub_id automático</span>
+      <h2 class="hub-card-title">Buscar na Shopee</h2>
     </div>
 
     <div class="filter-grid">
-      <div class="field" style="grid-column: span 2;">
-        <label>Palavra-chave ou Nicho</label>
-        <input type="text" id="sh-keyword" placeholder="Ex.: saco a vácuo, conjunto feminino, air fryer..." value="organizador casa">
+      <div class="field keyword-field">
+        <label for="sh-keyword">Produto ou categoria</label>
+          <input type="text" id="sh-keyword" placeholder="Ex.: saco a vácuo, conjunto feminino, air fryer..." value="organizador casa">
       </div>
       <div class="field">
-        <label>Ordenar por</label>
-        <select id="sh-sort">
+        <label for="sh-sort">Ordenar por</label>
+          <select id="sh-sort">
           {% for val, rotulo in ordenacoes_shopee %}
             <option value="{{ val }}" {% if val == 2 %}selected{% endif %}>{{ rotulo }}</option>
           {% endfor %}
         </select>
       </div>
       <div class="field">
-        <label>Preço Máx (R$)</label>
-        <input type="text" id="sh-preco-max" inputmode="decimal" placeholder="Ex.: 120,00">
+        <label for="sh-preco-max">Preço máximo (R$)</label>
+          <input type="text" id="sh-preco-max" inputmode="decimal" placeholder="Ex.: 120,00">
       </div>
       <div class="field">
-        <label>Comissão Mín (%)</label>
-        <input type="text" id="sh-comissao-min" inputmode="decimal" placeholder="Ex.: 8">
+        <label for="sh-comissao-min">Comissão mínima (%)</label>
+          <input type="text" id="sh-comissao-min" inputmode="decimal" placeholder="Ex.: 8">
       </div>
       <div class="field">
-        <label>Qtd. Resultados</label>
-        <select id="sh-limite">
+        <label for="sh-limite">Quantidade de ofertas</label>
+          <select id="sh-limite">
           <option value="12">12 ofertas</option>
           <option value="24" selected>24 ofertas</option>
           <option value="36">36 ofertas</option>
@@ -50,7 +45,7 @@
     </div>
 
     <div class="chip-bar">
-      <span style="font-size:0.76rem;color:var(--text-muted);align-self:center;margin-right:4px;">Nichos rápidos:</span>
+      <span style="font-size:0.76rem;color:var(--text-muted);align-self:center;margin-right:4px;">Sugestões</span>
       {% for rotulo, kw in nichos_shopee %}
         <button type="button" class="chip" onclick="selecionarNichoShopee('{{ kw|escapejs }}')">{{ rotulo }}</button>
       {% endfor %}
@@ -59,38 +54,73 @@
     <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-top:18px;padding-top:16px;border-top:1px solid var(--border);">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
         <div class="field" style="flex-direction:row;align-items:center;gap:8px;">
-          <label style="white-space:nowrap;">Enviar para:</label>
+          <label for="sh-canal-alvo">Grupo de destino</label>
           <select id="sh-canal-alvo" style="padding:7px 11px;">
-            <option value="">Todos os canais Shopee ativos ({{ canais_shopee|length }})</option>
+            <option value="">Selecione um grupo</option>
             {% for c in canais_shopee %}
               <option value="{{ c.pk }}">{{ c.nome }} ({{ c.get_tipo_display }})</option>
             {% endfor %}
           </select>
         </div>
         <label style="display:flex;align-items:center;gap:6px;font-size:0.82rem;color:var(--text-secondary);cursor:pointer;">
-          <input type="checkbox" id="sh-aprovar-direto" checked> Aprovar direto na fila
+          <input type="checkbox" id="sh-aprovar-direto"> Aprovar direto na fila
         </label>
       </div>
 
       <div style="display:flex;gap:10px;flex-wrap:wrap;">
-        <button type="button" class="btn" id="btn-salvar-piloto" onclick="salvarFiltroPiloto24h()">💾 Salvar Filtro no Piloto 24h</button>
-        <button type="button" class="btn btn-shopee" id="btn-garimpar-shopee" onclick="executarGarimpoShopee()">🔍 Garimpar Shopee Agora</button>
+        <button type="button" class="btn" id="btn-salvar-piloto" onclick="salvarFiltroPiloto24h()">Criar busca automática</button>
+        <button type="button" class="btn btn-shopee" id="btn-garimpar-shopee" onclick="executarGarimpoShopee()">Buscar ofertas</button>
       </div>
     </div>
   </section>
 
-  <div id="sh-status-bar" style="margin-bottom:14px;font-size:0.86rem;color:var(--text-muted);">
-    Clique em <strong>Garimpar Shopee Agora</strong> ou escolha um nicho acima para buscar ofertas com comissão ativa em tempo real.
+  <div role="status" id="sh-status-bar" style="margin-bottom:14px;font-size:0.86rem;color:var(--text-muted);">
+    Clique em <strong>Buscar ofertas</strong> ou escolha um nicho acima para buscar ofertas com comissão ativa em tempo real.
   </div>
 
   <section id="sh-grid-resultados" class="offers-grid"></section>
 
 {% elif aba == 'radar_ml' %}
+  {% if sugestoes_ml %}
+  <section class="hub-card hub-stack" style="margin-bottom:20px;">
+    <h2 class="hub-card-title">Encontradas pela busca automática</h2>
+    <ul class="hub-list">
+      {% for oferta in sugestoes_ml %}
+        <li>
+          <strong>{{ oferta.titulo }}</strong>
+          <p class="hub-help">Encontrada em {{ oferta.ultima_coleta|date:'d/m, H:i' }}</p>
+          <a href="?aba=manual&url={{ oferta.url|urlencode }}&titulo={{ oferta.titulo|urlencode }}&imagem_url={{ oferta.imagem_url|urlencode }}">Adicionar com link de afiliado</a>
+        </li>
+      {% endfor %}
+    </ul>
+    {% if canais_ml %}
+      <details>
+        <summary>Adicionar vários links de afiliado</summary>
+        <form method="post" class="hub-form" action="{% url 'hub_acao_post' %}">
+          {% csrf_token %}
+          <input type="hidden" name="acao" value="importar_links_ml">
+          <input type="hidden" name="next" value="{% url 'hub_garimpo' %}?aba=radar_ml&amp;categoria_ml={{ categoria_ml_ativa }}">
+          <div><label for="grupo-lote-ml">Grupo</label>
+            <select name="canal_id" id="grupo-lote-ml" required>
+              <option value="">Escolha o grupo</option>
+              {% for grupo in canais_ml %}<option value="{{ grupo.pk }}">{{ grupo.nome }}</option>{% endfor %}
+            </select>
+          </div>
+          <div><label for="links-lote-ml">Endereços dos produtos e links de afiliado</label>
+            <p id="links-lote-ajuda" class="hub-help">Em cada linha, cole o endereço de um produto encontrado pelo Hub, um espaço e o link de afiliado que você gerou para ele.</p>
+            <textarea name="links" id="links-lote-ml" rows="5" aria-describedby="links-lote-ajuda" required></textarea>
+          </div>
+          <button type="submit" class="btn btn-primary">Salvar para revisar</button>
+        </form>
+      </details>
+    {% endif %}
+  </section>
+  {% endif %}
   <section class="hub-card" style="margin-bottom:20px;">
     <div class="hub-card-header" style="margin-bottom:10px;">
       <div>
-        <h2 class="hub-card-title">📡 Top 20 Mais Vendidos · {{ categoria_ml_nome }}</h2>
-        <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-muted);">Token Mercado Livre renovado automaticamente. Abra o produto para gerar seu link <code>meli.la</code> ou use a Extensão Chrome 1-Clique.</p>
+        <h2 class="hub-card-title">Mais vendidos · {{ categoria_ml_nome }}</h2>
+        <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-muted);">Abra o produto para gerar seu link de afiliado. No computador, você também pode enviar a oferta pela extensão.</p>
       </div>
     </div>
     <div class="chip-bar">
@@ -126,9 +156,9 @@
           {% endif %}
           <div style="display:flex;gap:8px;margin-top:auto;padding-top:8px;">
             {% if item.url %}
-              <a href="{{ item.url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary" style="flex:1;">Abrir no ML ↗</a>
+              <a href="{{ item.url }}" target="_blank" rel="noopener" class="btn btn-sm btn-primary" style="flex:1;">Abrir na loja</a>
             {% endif %}
-            <a href="?aba=manual&url={{ item.url|urlencode }}&titulo={{ item.titulo|urlencode }}&preco={{ item.preco|default:''|urlencode }}&imagem_url={{ item.imagem_url|urlencode }}" class="btn btn-sm">+ Fila</a>
+            <a href="?aba=manual&url={{ item.url|urlencode }}&titulo={{ item.titulo|urlencode }}&preco={{ item.preco|default:''|urlencode }}&imagem_url={{ item.imagem_url|urlencode }}" class="btn btn-sm">Preparar oferta</a>
           </div>
         </div>
       </article>
@@ -143,71 +173,71 @@
   <!-- Captura Manual / Colar Link -->
   <section class="hub-card" style="max-width:780px;">
     <div class="hub-card-header">
-      <h2 class="hub-card-title">➕ Cadastrar Achadinho Manualmente</h2>
-      <span class="badge badge-ia">✨ Gera Copy Gemini Automaticamente</span>
+      <h2 class="hub-card-title">Adicionar oferta pelo link</h2>
     </div>
     <form method="post" action="{% url 'hub_acao_post' %}" style="display:grid;gap:14px;">
       {% csrf_token %}
       <input type="hidden" name="acao" value="capturar_manual">
       <input type="hidden" name="next" value="{% url 'hub_fila' %}">
 
+      <p class="hub-help">Para a Amazon, cole o link completo com a identificação de associado. O Hub prepara uma mensagem com o nome e o link do produto.</p>
       <div class="field">
-        <label>URL do Produto (Shopee ou Mercado Livre) *</label>
-        <input type="url" name="url" required placeholder="https://shopee.com.br/... ou https://produto.mercadolivre.com.br/..." value="{{ pre_url }}">
+        <label for="campo-url">Link do produto</label>
+          <input id="campo-url" type="url" name="url" required placeholder="Endereço completo na loja" value="{{ pre_url }}">
       </div>
 
       <div class="field">
-        <label>Título do Produto *</label>
-        <input type="text" name="titulo" required placeholder="Ex.: Sacos a Vácuo Kit 10 Unidades" value="{{ pre_titulo }}">
+        <label for="campo-titulo">Título do Produto *</label>
+          <input id="campo-titulo" type="text" name="titulo" required placeholder="Ex.: Sacos a Vácuo Kit 10 Unidades" value="{{ pre_titulo }}">
       </div>
 
       <div class="filter-grid">
         <div class="field">
-          <label>Preço Atual Por (R$) *</label>
-          <input type="text" name="preco" required inputmode="decimal" placeholder="31,00" value="{{ pre_preco }}">
+          <label for="campo-preco">Preço Atual Por (R$) *</label>
+          <input id="campo-preco" type="text" name="preco" required inputmode="decimal" placeholder="31,00" value="{{ pre_preco }}">
         </div>
         <div class="field">
-          <label>Preço Riscado De (R$ opcional)</label>
-          <input type="text" name="preco_original" inputmode="decimal" placeholder="85,00">
+          <label for="campo-preco_original">Preço Riscado De (R$ opcional)</label>
+          <input id="campo-preco_original" type="text" name="preco_original" inputmode="decimal" placeholder="85,00">
         </div>
         <div class="field">
-          <label>Categoria</label>
-          <input type="text" name="categoria" placeholder="Casa e organização">
+          <label for="campo-categoria">Categoria</label>
+          <input id="campo-categoria" type="text" name="categoria" placeholder="Casa e organização">
         </div>
       </div>
 
       <div class="filter-grid">
         <div class="field">
-          <label>Link de Afiliado (meli.la ou opcional na Shopee)</label>
-          <input type="url" name="url_afiliado" placeholder="{% if integracoes.shopee %}Deixe vazio na Shopee p/ gerar automático · Cole meli.la no ML{% else %}https://meli.la/... ou https://s.shopee.com.br/...{% endif %}">
+          <label for="campo-url_afiliado">Link de afiliado</label>
+          <input id="campo-url_afiliado" type="url" name="url_afiliado" placeholder="Cole o link gerado no programa de afiliados">
         </div>
         <div class="field">
-          <label>URL da Foto HTTPS (opcional)</label>
-          <input type="url" name="imagem_url" placeholder="https://..." value="{{ pre_imagem }}">
+          <label for="campo-imagem_url">Link da foto (opcional)</label>
+          <input id="campo-imagem_url" type="url" name="imagem_url" placeholder="https://..." value="{{ pre_imagem }}">
         </div>
       </div>
 
       <details style="background:var(--bg-input);padding:12px 14px;border-radius:12px;border:1px solid var(--border);">
-        <summary style="cursor:pointer;font-weight:650;font-size:0.86rem;">🎟️ Adicionar Cupom nesta oferta (opcional)</summary>
+        <summary style="cursor:pointer;font-weight:650;font-size:0.86rem;">Adicionar Cupom nesta oferta (opcional)</summary>
         <div class="filter-grid" style="margin-top:12px;">
           <div class="field">
-            <label>Código do Cupom</label>
-            <input type="text" name="cupom_codigo" placeholder="MELISUPERCLUB">
+            <label for="campo-cupom_codigo">Código do Cupom</label>
+          <input id="campo-cupom_codigo" type="text" name="cupom_codigo" placeholder="MELISUPERCLUB">
           </div>
           <div class="field">
-            <label>Tipo</label>
-            <select name="cupom_tipo">
+            <label for="campo-cupom_tipo">Tipo</label>
+          <select id="campo-cupom_tipo" name="cupom_tipo">
               <option value="percentual">Percentual (%)</option>
               <option value="fixo">Valor Fixo (R$)</option>
             </select>
           </div>
           <div class="field">
-            <label>Valor Desconto</label>
-            <input type="text" name="cupom_valor" inputmode="decimal" placeholder="20">
+            <label for="campo-cupom_valor">Valor Desconto</label>
+          <input id="campo-cupom_valor" type="text" name="cupom_valor" inputmode="decimal" placeholder="20">
           </div>
           <div class="field">
-            <label>Teto Máx (R$)</label>
-            <input type="text" name="cupom_teto" inputmode="decimal" placeholder="15,00">
+            <label for="campo-cupom_teto">Teto Máx (R$)</label>
+          <input id="campo-cupom_teto" type="text" name="cupom_teto" inputmode="decimal" placeholder="15,00">
           </div>
         </div>
         <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:0.83rem;">
@@ -217,22 +247,22 @@
 
       <div class="filter-grid">
         <div class="field">
-          <label>Canal de Destino</label>
-          <select name="canal_id">
-            <option value="">Todos os canais compatíveis ativos</option>
+          <label for="campo-canal_id">Grupo de destino</label>
+          <select id="campo-canal_id" name="canal_id" required>
+            <option value="">Selecione um grupo</option>
             {% for c in canais_ativos %}
               <option value="{{ c.pk }}">{{ c.nome }} ({{ c.get_tipo_display }})</option>
             {% endfor %}
           </select>
         </div>
         <div class="field">
-          <label>Ação na Fila</label>
-          <select name="modo_fila">
-            <option value="aprovar">Aprovar direto para disparo</option>
-            <option value="revisao">Deixar em Revisão (Estúdio de Copy)</option>
+          <label for="campo-modo_fila">Ação na Fila</label>
+          <select id="campo-modo_fila" name="modo_fila">
+            <option value="revisao">Salvar para revisar</option>
+            <option value="aprovar">Aprovar para envio</option>
           </select>
         </div>
-        <button type="submit" class="btn btn-ok" style="height:42px;">⚡ Gerar Copy &amp; Salvar na Fila</button>
+        <button type="submit" class="btn btn-ok" style="height:42px;">Salvar oferta</button>
       </div>
     </form>
   </section>
@@ -268,8 +298,8 @@
     const filtros = lerFiltrosShopee();
 
     btn.disabled = true;
-    btn.textContent = "⏳ Consultando Shopee API...";
-    status.textContent = "Buscando produtos com comissão ativa na Shopee Open API...";
+    btn.textContent = "Buscando ofertas…";
+    status.textContent = "Buscando produtos com comissão na Shopee…";
 
     try {
       const res = await HubUI.postJson("{% url 'hub_api_garimpar_shopee' %}", filtros);
@@ -288,7 +318,7 @@
             ${item.imagem_url ? `<img src="${HubUI.escapeHtml(item.imagem_url)}" alt="" loading="lazy">` : ""}
             <div class="offer-float-top">
               ${item.desconto_pct >= 3 ? `<span class="badge badge-discount">-${item.desconto_pct}% OFF</span>` : `<span></span>`}
-              ${item.vendas ? `<span class="badge" style="background:rgba(15,23,42,0.82);color:#e2e8f0;">🔥 ${item.vendas} vendidos</span>` : ""}
+              ${item.vendas ? `<span class="badge" style="background:rgba(15,23,42,0.82);color:#e2e8f0;">${item.vendas} vendidos</span>` : ""}
             </div>
           </div>
           <div class="offer-body">
@@ -298,14 +328,14 @@
               <span class="price-now">R$ ${HubUI.escapeHtml(item.preco_fmt)}</span>
             </div>
             <div class="offer-commission-bar">
-              <span>💰 Comissão ${HubUI.escapeHtml(item.taxa_comissao)}%</span>
+              <span>Comissão ${HubUI.escapeHtml(item.taxa_comissao)}%</span>
               <strong>+R$ ${HubUI.escapeHtml(item.ganho_estimado_fmt)}/venda</strong>
             </div>
             <div style="display:flex;gap:8px;margin-top:auto;padding-top:8px;">
               <button type="button" class="btn btn-sm btn-shopee" style="flex:1;" id="btn-card-${idx}" onclick="enviarCardShopeeFila(${idx})">
-                ⚡ Enviar p/ Fila
+                Enviar para a fila
               </button>
-              <a href="${HubUI.escapeHtml(item.url)}" target="_blank" rel="noopener" class="btn btn-sm" title="Ver na Shopee">↗</a>
+              <a href="${HubUI.escapeHtml(item.url)}" target="_blank" rel="noopener" class="btn btn-sm" aria-label="Ver produto na Shopee">Ver produto</a>
             </div>
           </div>
         </article>
@@ -315,7 +345,7 @@
       HubUI.toast(err.message, "erro");
     } finally {
       btn.disabled = false;
-      btn.textContent = "🔍 Garimpar Shopee Agora";
+      btn.textContent = "Buscar ofertas";
     }
   }
 
@@ -325,7 +355,7 @@
     const btn = document.getElementById(`btn-card-${idx}`);
     const filtros = lerFiltrosShopee();
     btn.disabled = true;
-    btn.textContent = "⏳ Gerando link + IA...";
+    btn.textContent = "Preparando oferta…";
 
     try {
       const res = await HubUI.postJson("{% url 'hub_api_enviar_card_fila' %}", {
@@ -345,30 +375,25 @@
         aprovar_direto: filtros.aprovar_direto,
       });
       btn.className = "btn btn-sm btn-ok";
-      btn.textContent = "✓ Na Fila!";
+      btn.textContent = "Na fila";
       HubUI.toast(res.mensagem);
     } catch (err) {
       btn.disabled = false;
-      btn.textContent = "⚡ Enviar p/ Fila";
+      btn.textContent = "Enviar para a fila";
       HubUI.toast(err.message, "erro");
     }
   }
 
-  async function salvarFiltroPiloto24h() {
-    const btn = document.getElementById("btn-salvar-piloto");
+  function salvarFiltroPiloto24h() {
     const filtros = lerFiltrosShopee();
-    btn.disabled = true;
-    try {
-      const res = await HubUI.postJson("{% url 'hub_api_salvar_regra_shopee' %}", {
-        ...filtros,
-        auto_aprovar: filtros.aprovar_direto,
-      });
-      HubUI.toast(res.mensagem);
-    } catch (err) {
-      HubUI.toast(err.message, "erro");
-    } finally {
-      btn.disabled = false;
-    }
+    const params = new URLSearchParams({
+      termo: filtros.keyword,
+      preco_maximo: filtros.preco_maximo,
+      comissao_minima_percentual: filtros.comissao_minima,
+      ordenacao_shopee: filtros.sort_type,
+      grupo: filtros.canal_id,
+    });
+    window.location.assign("{% url 'hub_automacao' %}?" + params.toString());
   }
 </script>
 {% endif %}

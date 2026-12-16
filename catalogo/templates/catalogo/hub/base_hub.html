@@ -1,141 +1,62 @@
 {% load static %}
-<!DOCTYPE html>
-<html lang="pt-BR" data-theme="dark">
+<!doctype html>
+<html lang="pt-BR" data-theme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="csrf-token" content="{{ csrf_token }}">
-  <title>{% block title %}Achadinhos Hub{% endblock %} · Central do Afiliado</title>
+  <title>{% block title %}Achadinhos Hub{% endblock %} · Achadinhos</title>
   <link rel="stylesheet" href="{% static 'catalogo/hub/hub.css' %}">
   <script src="{% static 'catalogo/hub/hub.js' %}"></script>
 </head>
-<body>
-  <div class="hub-shell">
-    <!-- Sidebar Desktop -->
-    <aside class="hub-sidebar">
-      <div class="brand-box">
-        <div class="brand-logo">⚡</div>
-        <div>
-          <div class="brand-name">Achadinhos Hub</div>
-          <div class="brand-sub">Motor 24h · IA &amp; Multi-Canal</div>
-        </div>
-      </div>
-
-      <div>
-        <div class="nav-section-label">Operação</div>
-        <nav class="hub-nav">
-          <a href="{% url 'hub_dashboard' %}" class="{% if secao_ativa == 'dashboard' %}active{% endif %}">
-            <span class="nav-item-left">📊 Visão Geral</span>
-          </a>
-          <a href="{% url 'hub_garimpo' %}" class="{% if secao_ativa == 'garimpo' %}active{% endif %}">
-            <span class="nav-item-left">🔍 Garimpar Ofertas</span>
-            <span class="badge badge-shopee" style="padding:1px 7px;font-size:0.68rem;">LIVE</span>
-          </a>
-          <a href="{% url 'hub_fila' %}" class="{% if secao_ativa == 'fila' %}active{% endif %}">
-            <span class="nav-item-left">✨ Fila &amp; Copy IA</span>
-            {% if contagens_menu.envio_incerto %}
-              <span class="nav-pill danger">! {{ contagens_menu.envio_incerto }}</span>
-            {% elif contagens_menu.em_revisao %}
-              <span class="nav-pill warn">{{ contagens_menu.em_revisao }}</span>
-            {% elif contagens_menu.aprovada %}
-              <span class="nav-pill">{{ contagens_menu.aprovada }}</span>
-            {% endif %}
-          </a>
-          <a href="{% url 'hub_canais' %}" class="{% if secao_ativa == 'canais' %}active{% endif %}">
-            <span class="nav-item-left">💬 Canais &amp; WhatsApp</span>
-          </a>
-          <a href="{% url 'hub_automacao' %}" class="{% if secao_ativa == 'automacao' %}active{% endif %}">
-            <span class="nav-item-left">🎟️ Cupons &amp; Piloto 24h</span>
-          </a>
-          <a href="{% url 'hub_metricas' %}" class="{% if secao_ativa == 'metricas' %}active{% endif %}">
-            <span class="nav-item-left">📈 Métricas &amp; Ganhos</span>
-          </a>
+<body data-section="{{ secao_ativa|default:'acesso' }}">
+  <a class="skip-link" href="#conteudo">Ir para o conteúdo</a>
+  <div class="hub-shell{% if not request.user.is_authenticated %} hub-shell-login{% endif %}">
+    {% if request.user.is_authenticated %}
+      <aside class="hub-sidebar">
+        <a class="brand-name" href="{% url 'hub_dashboard' %}"><span class="brand-mark">{% include 'catalogo/hub/icone.html' with nome='tag' only %}</span>Achadinhos<span class="brand-hub">Hub</span></a>
+        <nav class="hub-nav" aria-label="Menu do Hub">
+          {% include 'catalogo/hub/navegacao.html' %}
         </nav>
-      </div>
-
-      <div>
-        <div class="nav-section-label">Ferramentas</div>
-        <nav class="hub-nav">
-          <a href="{% url 'admin:index' %}">
-            <span class="nav-item-left">⚙️ Backoffice (Admin)</span>
-          </a>
+        <nav class="hub-nav nav-secondary" aria-label="Ferramentas">
+          <a href="{% url 'hub_cupons' %}"{% if request.resolver_match.url_name == 'hub_cupons' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='coupon' only %}Cupons</a>
+          <a href="{% url 'hub_metricas' %}"{% if secao_ativa == 'metricas' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='chart' only %}Resultados</a>
         </nav>
-      </div>
-
-      <div class="sidebar-status-card">
-        <div style="font-size:0.75rem;font-weight:700;color:var(--text-main);margin-bottom:2px;">Conexões Ativas</div>
-        <div class="status-row">
-          <span><span class="dot {% if not cfg_motor.pausa_global %}dot-ok{% else %}dot-warn{% endif %}"></span>Motor 24h</span>
-          <strong>{% if cfg_motor.pausa_global %}Pausado{% else %}Ativo{% endif %}</strong>
-        </div>
-        <div class="status-row">
-          <span><span class="dot {% if integracoes.whatsapp.connected %}dot-ok{% elif integracoes.whatsapp.bridge_online %}dot-warn{% else %}dot-off{% endif %}"></span>WhatsApp</span>
-          <strong>{% if integracoes.whatsapp.connected %}Conectado{% elif integracoes.whatsapp.bridge_online %}QR Code{% else %}Offline{% endif %}</strong>
-        </div>
-        <div class="status-row">
-          <span><span class="dot {% if integracoes.gemini %}dot-ok{% else %}dot-off{% endif %}"></span>Gemini IA</span>
-          <strong>{% if integracoes.gemini %}Pronto{% else %}Fallback{% endif %}</strong>
-        </div>
-        <div class="status-row">
-          <span><span class="dot {% if integracoes.shopee %}dot-ok{% else %}dot-off{% endif %}"></span>Shopee API</span>
-          <strong>{% if integracoes.shopee %}Conectada{% else %}Ausente{% endif %}</strong>
-        </div>
-        <div class="status-row">
-          <span><span class="dot {% if integracoes.telegram %}dot-ok{% else %}dot-off{% endif %}"></span>Telegram Bot</span>
-          <strong>{% if integracoes.telegram %}Pronto{% else %}Ausente{% endif %}</strong>
-        </div>
-      </div>
-    </aside>
-
-    <!-- Conteúdo Principal -->
+        <form class="hub-logout" method="post" action="{% url 'hub_logout' %}">
+          {% csrf_token %}<button class="btn btn-sm">{% include 'catalogo/hub/icone.html' with nome='exit' only %}Sair</button>
+        </form>
+      </aside>
+    {% endif %}
     <div class="hub-main">
       <header class="hub-topbar">
-        <div class="page-heading">
-          <h1>{% block page_title %}Central do Afiliado{% endblock %}</h1>
-          <p>{% block page_subtitle %}Operação unificada de garimpo, copywriting com IA e disparos automáticos.{% endblock %}</p>
-        </div>
-        <div class="topbar-actions">
-          <button type="button" class="btn btn-sm" onclick="HubUI.alternarTema()" title="Alternar tema claro/escuro">🌗 Tema</button>
-          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
-            {% csrf_token %}
-            <input type="hidden" name="acao" value="rodar_ciclo_agora">
-            <input type="hidden" name="next" value="{{ request.get_full_path }}">
-            <button type="submit" class="btn btn-sm btn-primary" title="Executa 1 ciclo de coleta + fila agora">⚡ Rodar Ciclo</button>
-          </form>
-          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
-            {% csrf_token %}
-            <input type="hidden" name="acao" value="alternar_pausa_global">
-            <input type="hidden" name="next" value="{{ request.get_full_path }}">
-            {% if cfg_motor.pausa_global %}
-              <button type="submit" class="btn btn-sm btn-ok">▶ Ativar Motor</button>
-            {% else %}
-              <button type="submit" class="btn btn-sm btn-warn">⏸ Pausar Motor</button>
-            {% endif %}
-          </form>
+        <div class="hub-context"><span class="context-brand"><span class="brand-mark">{% include 'catalogo/hub/icone.html' with nome='tag' only %}</span>Achadinhos Hub</span><span class="context-date">{% include 'catalogo/hub/icone.html' with nome='calendar' only %}{% now "j \d\e F \d\e Y" %}</span></div>
+        <div class="hub-actions appearance-actions">
+          <button class="btn btn-sm theme-toggle" type="button" data-theme-toggle aria-pressed="false" aria-label="Modo escuro">{% include 'catalogo/hub/icone.html' with nome='moon' only %}<span>Modo escuro</span></button>
+          {% if request.user.is_authenticated %}
+            <form class="mobile-logout" method="post" action="{% url 'hub_logout' %}">
+              {% csrf_token %}<button class="btn btn-sm">Sair</button>
+            </form>
+          {% endif %}
         </div>
       </header>
-
-      <main class="hub-content">
-        {% if messages %}
-          {% for message in messages %}
-            <div class="hub-alert {{ message.tags|default:'info' }}">{{ message }}</div>
-          {% endfor %}
-        {% endif %}
-
+      <main id="conteudo" class="hub-content" tabindex="-1">
+        <div class="page-heading">
+          <h1>{% block page_title %}Achadinhos{% endblock %}</h1>
+          <p>{% block page_subtitle %}{% endblock %}</p>
+        </div>
+        {% for message in messages %}
+          <div class="hub-alert {{ message.tags|default:'info' }}" role="{% if 'error' in message.tags %}alert{% else %}status{% endif %}">{{ message }}</div>
+        {% endfor %}
         {% block content %}{% endblock %}
       </main>
     </div>
   </div>
-
-  <!-- Navegação Inferior Mobile -->
-  <nav class="mobile-nav">
-    <a href="{% url 'hub_dashboard' %}" class="{% if secao_ativa == 'dashboard' %}active{% endif %}">📊<span>Início</span></a>
-    <a href="{% url 'hub_garimpo' %}" class="{% if secao_ativa == 'garimpo' %}active{% endif %}">🔍<span>Garimpo</span></a>
-    <a href="{% url 'hub_fila' %}" class="{% if secao_ativa == 'fila' %}active{% endif %}">✨<span>Fila ({{ contagens_menu.em_revisao|add:contagens_menu.aprovada }})</span></a>
-    <a href="{% url 'hub_canais' %}" class="{% if secao_ativa == 'canais' %}active{% endif %}">💬<span>WhatsApp</span></a>
-    <a href="{% url 'hub_metricas' %}" class="{% if secao_ativa == 'metricas' %}active{% endif %}">📈<span>Métricas</span></a>
-  </nav>
-
+  {% if request.user.is_authenticated %}
+    <nav class="mobile-nav" aria-label="Menu do Hub">
+      {% include 'catalogo/hub/navegacao.html' %}
+    </nav>
+    {% include 'catalogo/hub/dialogo_confirmacao.html' %}
+  {% endif %}
   {% block extra_js %}{% endblock %}
 </body>
 </html>

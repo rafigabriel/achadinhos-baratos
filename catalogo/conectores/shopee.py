@@ -37,6 +37,7 @@ class _SemRedirecionamento(HTTPRedirectHandler):
 class ResultadoColetaShopee:
     registros: list[dict] = field(default_factory=list)
     ignorados: list[str] = field(default_factory=list)
+    tem_proxima_pagina: bool = False
 
 
 def obter_credenciais_shopee(
@@ -170,6 +171,7 @@ def buscar_ofertas_shopee(
     categoria_destino: str = "Geral Shopee",
     sort_type: int = 2,
     limite: int = 20,
+    pagina: int = 1,
     preco_maximo: Decimal | None = None,
     comissao_minima_pct: Decimal | None = None,
     app_id: str | None = None,
@@ -181,6 +183,8 @@ def buscar_ofertas_shopee(
         raise ErroShopee("Critério de ordenação da Shopee inválido (use 1, 2, 4 ou 5).")
     if type(limite) is not int or not 1 <= limite <= 50:
         raise ErroShopee("O limite da coleta na Shopee deve ficar entre 1 e 50 itens.")
+    if type(pagina) is not int or pagina < 1:
+        raise ErroShopee("A página da Shopee deve ser um inteiro positivo.")
 
     cat_final = (categoria_destino or keyword or "Geral Shopee").strip()[:160] or "Geral Shopee"
     kw_limpo = (keyword or "").strip()
@@ -191,7 +195,7 @@ def buscar_ofertas_shopee(
     else:
         consultar = transporte
 
-    args_gql = ["listType: 0", f"sortType: {int(sort_type)}", f"limit: {int(limite)}", "page: 1"]
+    args_gql = ["listType: 0", f"sortType: {int(sort_type)}", f"limit: {int(limite)}", f"page: {pagina}"]
     if kw_limpo:
         args_gql.insert(0, f"keyword: {json.dumps(kw_limpo, ensure_ascii=False)}")
     assinatura_args = ", ".join(args_gql)
@@ -199,12 +203,14 @@ def buscar_ofertas_shopee(
     query_com_desconto = (
         "{ productOfferV2("
         + assinatura_args
-        + ") { nodes { itemId shopId productName priceMin priceDiscountRate commissionRate sales imageUrl productLink offerLink } } }"
+        + ") { nodes { itemId shopId productName priceMin priceDiscountRate commissionRate sales imageUrl productLink offerLink } "
+        + "pageInfo { hasNextPage } } }"
     )
     query_basica = (
         "{ productOfferV2("
         + assinatura_args
-        + ") { nodes { itemId shopId productName priceMin commissionRate sales imageUrl productLink offerLink } } }"
+        + ") { nodes { itemId shopId productName priceMin commissionRate sales imageUrl productLink offerLink } "
+        + "pageInfo { hasNextPage } } }"
     )
 
     def _executar_com_retry(q: str) -> dict:
@@ -227,10 +233,11 @@ def buscar_ofertas_shopee(
     if not isinstance(nodos, list):
         raise ErroShopee("Resposta de productOfferV2 sem lista de ofertas.")
 
-    resultado = ResultadoColetaShopee()
+    paginacao = bloco.get("pageInfo") or {}
+    resultado = ResultadoColetaShopee(tem_proxima_pagina=bool(nodos and paginacao.get("hasNextPage")))
     vistos: set[tuple[str, str]] = set()
 
-    for pos, nodo in enumerate(nodos, 1):
+    for pos, nodo in enumerate(nodos, (pagina - 1) * limite + 1):
         if not isinstance(nodo, dict):
             resultado.ignorados.append(f"Posição {pos}: formato inesperado.")
             continue

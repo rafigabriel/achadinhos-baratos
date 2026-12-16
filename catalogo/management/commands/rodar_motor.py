@@ -4,9 +4,12 @@ import time
 from django.core.exceptions import ValidationError
 from django.core.management.base import BaseCommand, CommandError
 from django.utils.dateparse import parse_datetime
+from django.utils import timezone
 from django.utils.timezone import is_aware
 
 from catalogo.motor import executar_ciclo_motor
+from catalogo.models import ConfiguracaoMotor
+from catalogo.whatsapp import ErroWhatsApp, garantir_bridge_whatsapp_local
 
 
 class Command(BaseCommand):
@@ -65,6 +68,7 @@ class Command(BaseCommand):
             default=None,
             help="Horário ISO-8601 com fuso para ensaiar simulação (ex.: 2026-12-01T23:30:00-03:00).",
         )
+        parser.add_argument("--servico-hub", help="Identificador do serviço contínuo iniciado pelo Hub.")
 
     def _interpretar_agora(self, texto: str | None, simular: bool) -> datetime | None:
         if not texto:
@@ -110,8 +114,25 @@ class Command(BaseCommand):
             raise CommandError("Ao informar --agora, utilize também --uma-vez.")
 
         realizados = 0
+        servico = options["servico_hub"]
+        if servico and (simular or uma_vez):
+            raise CommandError("O serviço do Hub requer execução contínua.")
         try:
             while True:
+                if not simular and not uma_vez and options["canal"] is None and options["busca"] is None:
+                    ConfiguracaoMotor.obter()
+                    configuracao = ConfiguracaoMotor.objects.filter(pk=1)
+                    if servico:
+                        configuracao = configuracao.filter(servico_id=servico, pausa_global=False)
+                    else:
+                        configuracao = configuracao.filter(servico_id="")
+                    if not configuracao.update(servico_visto_em=timezone.now()):
+                        break
+                if not simular and realizados == 0:
+                    try:
+                        garantir_bridge_whatsapp_local()
+                    except ErroWhatsApp as exc:
+                        self.stderr.write(self.style.WARNING(f"WhatsApp: {exc}"))
                 execucao = executar_ciclo_motor(
                     simular=simular,
                     agora=instante_fixo,
@@ -128,3 +149,6 @@ class Command(BaseCommand):
             raise CommandError(" ".join(exc.messages)) from None
         except KeyboardInterrupt:
             self.stdout.write("Motor encerrado pelo operador.")
+        finally:
+            if servico:
+                ConfiguracaoMotor.objects.filter(pk=1, servico_id=servico).update(servico_id="", servico_visto_em=None)

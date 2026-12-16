@@ -1,0 +1,102 @@
+{% extends "catalogo/hub/base_hub.html" %}
+{% block title %}Cupons{% endblock %}
+{% block page_title %}Cupons{% endblock %}
+{% block page_subtitle %}Cadastre descontos e acompanhe a validade dos seus cupons.{% endblock %}
+{% block content %}
+  {% include 'catalogo/hub/abas_ofertas.html' %}
+  <section class="hub-card">
+    <div class="hub-card-header">
+      <h2 class="hub-card-title">Cadastrar cupom</h2>
+      <span class="badge badge-ok">Desconto conferido no envio</span>
+    </div>
+
+    <form method="post" action="{% url 'hub_acao_post' %}" style="display:grid;gap:12px;">
+      {% csrf_token %}
+      <input type="hidden" name="acao" value="salvar_cupom">
+      <input type="hidden" name="next" value="{% url 'hub_cupons' %}">
+
+      <div class="filter-grid">
+        <div class="field">
+          <label for="campo-plataforma">Plataforma</label>
+          <select id="campo-plataforma" name="plataforma">
+            <option value="shopee">Shopee</option>
+            <option value="mercado_livre">Mercado Livre</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="campo-codigo">Código do Cupom</label>
+          <input id="campo-codigo" type="text" name="codigo" placeholder="Ex.: MELISUPERCLUB (vazio = no anúncio)">
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="campo-nome">Nome / Identificação *</label>
+          <input id="campo-nome" type="text" name="nome" required placeholder="Ex.: Cupom 20% Casa e Cozinha">
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label for="campo-tipo_desconto">Tipo de Desconto</label>
+          <select id="campo-tipo_desconto" name="tipo_desconto">
+            <option value="percentual">Percentual (%)</option>
+            <option value="fixo">Valor Fixo (R$)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="campo-valor_desconto">Desconto (% ou R$) *</label>
+          <input id="campo-valor_desconto" type="text" name="valor_desconto" required inputmode="decimal" placeholder="20">
+        </div>
+        <div class="field">
+          <label for="campo-teto_desconto">Teto Máx (R$)</label>
+          <input id="campo-teto_desconto" type="text" name="teto_desconto" inputmode="decimal" placeholder="Opcional">
+        </div>
+      </div>
+
+      <div class="filter-grid">
+        <div class="field">
+          <label for="campo-pedido_minimo">Pedido Mínimo (R$)</label>
+          <input id="campo-pedido_minimo" type="text" name="pedido_minimo" inputmode="decimal" placeholder="0,00">
+        </div>
+        <div class="field">
+          <label for="campo-validade_horas">Vence em (horas)</label>
+          <input id="campo-validade_horas" type="number" name="validade_horas" min="1" max="720" placeholder="Ex.: 24 (opcional)">
+        </div>
+      </div>
+
+      <label style="display:flex;align-items:center;gap:8px;font-size:0.84rem;">
+        <input type="checkbox" name="somente_pix" value="1"> Exclusivo para pagamento no Pix
+      </label>
+
+      <button type="submit" class="btn btn-ok">Ativar cupom</button>
+    </form>
+
+    <div style="margin-top:20px;border-top:1px solid var(--border);padding-top:14px;">
+      <div style="font-size:0.82rem;font-weight:700;color:var(--text-muted);margin-bottom:10px;">CUPONS CADASTRADOS</div>
+      {% for cp in cupons %}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;background:var(--bg-input);">
+          <div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <strong>{{ cp.codigo|default:"No anúncio" }}</strong>
+              <span class="badge {% if cp.plataforma == 'shopee' %}badge-shopee{% else %}badge-ml{% endif %}">{{ cp.get_plataforma_display }}</span>
+              {% if not cp.ativo %}<span class="badge badge-danger">Inativo</span>{% endif %}
+            </div>
+            <div style="font-size:0.78rem;color:var(--text-muted);">
+              {{ cp.nome }} ·
+              {% if cp.tipo_desconto == 'percentual' %}{{ cp.valor_desconto }}% OFF{% else %}R$ {{ cp.valor_desconto }} OFF{% endif %}
+              {% if cp.valido_ate %}· Até {{ cp.valido_ate|date:"d/m H:i" }}{% endif %}
+            </div>
+          </div>
+          <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+            {% csrf_token %}
+            <input type="hidden" name="acao" value="alternar_cupom">
+            <input type="hidden" name="cupom_id" value="{{ cp.pk }}">
+            <input type="hidden" name="next" value="{% url 'hub_cupons' %}">
+            <button type="submit" class="btn btn-sm">{% if cp.ativo %}Desativar{% else %}Ativar{% endif %}</button>
+          </form>
+        </div>
+      {% empty %}
+        <div style="font-size:0.84rem;color:var(--text-muted);">Nenhum cupom cadastrado.</div>
+      {% endfor %}
+    </div>
+  </section>
+{% endblock %}

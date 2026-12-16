@@ -1,29 +1,29 @@
 {% extends "catalogo/hub/base_hub.html" %}
-{% block title %}Métricas &amp; Ganhos{% endblock %}
-{% block page_title %}Métricas, Rastreio &amp; Comissões{% endblock %}
-{% block page_subtitle %}Acompanhe o desempenho por canal, categorias campeãs, Sub_ids rastreados e estrutura para conciliação de vendas.{% endblock %}
+{% block title %}Resultados de publicação{% endblock %}
+{% block page_title %}Resultados de publicação{% endblock %}
+{% block page_subtitle %}Acompanhe os envios por grupo, loja e categoria.{% endblock %}
 
 {% block content %}
 <section class="kpi-grid">
   <div class="kpi-card">
-    <span class="kpi-label">Publicações (7 Dias)</span>
-    <span class="kpi-value" style="color:#34d399;">{{ metricas.total_7d }}</span>
+    <span class="kpi-label">Publicações em 7 dias</span>
+    <span class="kpi-value" style="color:var(--ok);">{{ metricas.total_7d }}</span>
     <span class="kpi-foot">{{ metricas.total_30d }} nos últimos 30 dias</span>
   </div>
   <div class="kpi-card">
     <span class="kpi-label">Ofertas com Cupom</span>
-    <span class="kpi-value" style="color:#fbbf24;">{{ metricas.taxa_cupom_pct }}%</span>
+    <span class="kpi-value" style="color:var(--warn);">{{ metricas.taxa_cupom_pct }}%</span>
     <span class="kpi-foot">{{ metricas.com_cupom_30d }} posts com cupom em 30d</span>
   </div>
   <div class="kpi-card">
     <span class="kpi-label">Comissão Média Shopee</span>
-    <span class="kpi-value" style="color:#ff7a5c;">{{ metricas.comissao_media_shopee }}%</span>
+    <span class="kpi-value" style="color:var(--shopee);">{{ metricas.comissao_media_shopee }}%</span>
     <span class="kpi-foot">Média real das ofertas coletadas</span>
   </div>
   <div class="kpi-card">
     <span class="kpi-label">Links Rastreados Ativos</span>
-    <span class="kpi-value" style="color:#818cf8;">{{ metricas.links_ativos }}</span>
-    <span class="kpi-foot">Com Sub_id / Etiqueta por canal</span>
+    <span class="kpi-value" style="color:var(--brand-primary);">{{ metricas.links_ativos }}</span>
+    <span class="kpi-foot">Identificados por grupo</span>
   </div>
 </section>
 
@@ -31,15 +31,15 @@
   <!-- Volume por Canal -->
   <section class="hub-card">
     <div class="hub-card-header">
-      <h2 class="hub-card-title">💬 Envios por Canal &amp; Grupo</h2>
+      <h2 class="hub-card-title">Envios por grupo</h2>
     </div>
     {% for c in por_canal %}
       <div style="display:flex;justify-content:space-between;align-items:center;padding:11px 13px;border:1px solid var(--border);border-radius:10px;margin-bottom:8px;background:var(--bg-input);">
         <div>
           <strong>{{ c.canal__nome }}</strong>
           <div style="font-size:0.76rem;color:var(--text-muted);">
-            Tipo: {{ c.canal__tipo|upper }}
-            {% if c.canal__sub_id_padrao %}· Sub_id: <code>{{ c.canal__sub_id_padrao }}</code>{% endif %}
+            {{ c.canal__tipo|capfirst }}
+            {% if c.canal__sub_id_padrao %}· Etiqueta <code>{{ c.canal__sub_id_padrao }}</code>{% endif %}
           </div>
         </div>
         <span class="badge badge-ok">{{ c.total }} posts</span>
@@ -52,12 +52,12 @@
   <!-- Top Categorias & Plataformas -->
   <section class="hub-card">
     <div class="hub-card-header">
-      <h2 class="hub-card-title">🏷️ Categorias &amp; Plataformas</h2>
+      <h2 class="hub-card-title">Lojas e categorias</h2>
     </div>
     {% for p in por_plataforma %}
       <div style="display:flex;justify-content:space-between;align-items:center;padding:11px 13px;border:1px solid var(--border);border-radius:10px;margin-bottom:10px;background:var(--bg-input);">
-        <span class="badge {% if p.oferta__plataforma == 'shopee' %}badge-shopee{% else %}badge-ml{% endif %}">{{ p.oferta__plataforma|upper }}</span>
-        <span style="font-size:0.84rem;"><strong>{{ p.total }}</strong> envios · Ticket médio <strong>R$ {{ p.ticket_medio|floatformat:2 }}</strong></span>
+        <span class="badge badge-loja-{{ p.oferta__plataforma }}">{% if p.oferta__plataforma == 'mercado_livre' %}Mercado Livre{% else %}{{ p.oferta__plataforma|capfirst }}{% endif %}</span>
+        <span style="font-size:0.84rem;"><strong>{{ p.total }}</strong> envios · Preço médio <strong>R$ {{ p.ticket_medio|floatformat:2 }}</strong></span>
       </div>
     {% endfor %}
 
@@ -76,12 +76,11 @@
 <section class="hub-card">
   <div class="hub-card-header">
     <div>
-      <h2 class="hub-card-title">💰 Rastreio de Comissões por Sub_id / Etiqueta</h2>
+      <h2 class="hub-card-title">Links de afiliado por grupo</h2>
       <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-muted);">
-        Todos os links curtos gerados já saem carimbados com o <code>Sub_id</code> de cada grupo para cruzar vendas reais da Shopee (`conversionReport`) e relatórios do Mercado Livre.
+        Veja quantos links foram gerados com a etiqueta de cada grupo.
       </p>
     </div>
-    <span class="badge badge-ia">Pronto p/ Conciliação de Vendas</span>
   </div>
 
   <div class="grid-3">
@@ -94,7 +93,7 @@
         <span class="badge badge-ok">{{ et.total_links }} links</span>
       </div>
     {% empty %}
-      <div style="color:var(--text-muted);font-size:0.86rem;">Os Sub_ids emitidos por grupo aparecerão aqui automaticamente conforme você garimpar ofertas.</div>
+      <div style="color:var(--text-muted);font-size:0.86rem;">As etiquetas aparecem aqui quando um grupo recebe seu primeiro link identificado.</div>
     {% endfor %}
   </div>
 </section>

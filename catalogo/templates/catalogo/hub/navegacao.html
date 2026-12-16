@@ -1,0 +1,5 @@
+<a href="{% url 'hub_dashboard' %}"{% if secao_ativa == 'dashboard' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='home' only %}Hoje</a>
+<a href="{% url 'hub_garimpo' %}"{% if secao_ativa == 'garimpo' and request.resolver_match.url_name != 'hub_cupons' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='tag' only %}Ofertas</a>
+<a href="{% url 'hub_fila' %}"{% if secao_ativa == 'fila' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='send' only %}Publicações</a>
+<a href="{% url 'hub_canais' %}"{% if secao_ativa == 'canais' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='group' only %}Grupos</a>
+<a href="{% url 'hub_automacao' %}"{% if secao_ativa == 'automacao' %} class="active" aria-current="page"{% endif %}>{% include 'catalogo/hub/icone.html' with nome='auto' only %}Busca automática</a>

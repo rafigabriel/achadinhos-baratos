@@ -124,13 +124,14 @@ class CuradoriaPublicacaoTests(TestCase):
             oferta=oitavo.oferta, canal=self.canal_wa, criada_em=oitavo.observado_em
         )
         self.assertTrue(criada)
-        self.assertIn("Publicidade · Casa e cozinha", pub.texto_mensagem)
+        self.assertIn("Casa e cozinha\n", pub.texto_mensagem)
+        self.assertTrue(pub.texto_mensagem.startswith("Publicidade"))
         self.assertIn("(inox) — R$ 39,90", pub.texto_mensagem)
         self.assertIn("últimos 30 dias foi de R$ 49,90 (queda de 20%)", pub.texto_mensagem)
         self.assertIn("https://s.shopee.com.br/balanca39", pub.texto_mensagem)
         self.assertIn("Posso receber comissão", pub.texto_mensagem)
 
-    def test_bloqueia_aprovacao_sem_link_sem_elegibilidade_ou_sem_aviso_publicidade(self):
+    def test_bloqueia_aprovacao_sem_link_ou_sem_elegibilidade(self):
         obs = self.registrar_balanca(elegivel=None)
         pub, _ = enfileirar_para_curadoria(
             oferta=obs.oferta, canal=self.canal_wa, criada_em=self.base_em
@@ -155,16 +156,17 @@ class CuradoriaPublicacaoTests(TestCase):
         self.assertEqual(aprovada.estado, EstadoPublicacao.APROVADA)
         self.assertIn("https://s.shopee.com.br/balancaok", aprovada.texto_mensagem)
 
+        texto_editado = aprovada.texto_mensagem.replace("\n\n", "\n\nPara sua cozinha!\n\n", 1)
+        atualizada = aprovar_publicacao(
+            aprovada,
+            texto_mensagem=texto_editado,
+            agora=instante_confirmado + timedelta(minutes=15),
+        )
+        self.assertEqual(atualizada.texto_mensagem, texto_editado)
         with self.assertRaises(ValidationError):
             aprovar_publicacao(
                 aprovada,
-                texto_mensagem="Oferta sem aviso https://s.shopee.com.br/balancaok",
-                agora=instante_confirmado + timedelta(minutes=15),
-            )
-        with self.assertRaises(ValidationError):
-            aprovar_publicacao(
-                aprovada,
-                texto_mensagem="Publicidade sem o link da conta",
+                texto_mensagem="Oferta sem o link oficial",
                 agora=instante_confirmado + timedelta(minutes=15),
             )
 

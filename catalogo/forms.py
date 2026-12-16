@@ -9,6 +9,7 @@ from django.utils import timezone
 from .cupons import selecionar_melhor_cupom
 from .curadoria import analisar_sinais_oferta, montar_mensagem_oferta
 from .models import (
+    ORDEM_BLOCOS_PADRAO,
     DIAS_SEMANA_OPCOES,
     BuscaSalva,
     CanalDestino,
@@ -128,7 +129,7 @@ class ObservacaoAssistidaForm(forms.Form):
         max_length=2048,
         required=False,
         widget=forms.URLInput(attrs={"size": 80}),
-        help_text="Opcional (HTTPS de mlstatic.com ou shopee.com.br para envio com selo @canal).",
+        help_text="Opcional (HTTPS de mlstatic.com ou shopee.com.br para envio da foto).",
     )
     observado_em = forms.DateTimeField(
         label="Observado em",
@@ -359,6 +360,10 @@ class PublicacaoCriacaoForm(forms.ModelForm):
                     gancho_criativo=gancho,
                     placeholder_link=PLACEHOLDER_LINK,
                 )
+                self.instance.texto_padrao = self.instance.texto_mensagem
+                self.instance.produto_revisado = self.instance.dados_produto(obs_atual)
+                self.instance.estilo_publicacao = canal.estilo_mensagem
+                self.instance.busca_apenas_referencia = bool(busca and not busca.abastecer_fila and not busca.tem_coleta_remota)
         if not self.errors:
             try:
                 super()._post_clean()
@@ -413,8 +418,6 @@ class CanalDestinoForm(forms.ModelForm):
             "estilo_mensagem",
             "ordem_blocos",
             "enviar_foto",
-            "carimbar_marca_foto",
-            "texto_marca_foto",
             "usar_gancho_ia",
         )
 
@@ -438,7 +441,7 @@ class CanalDestinoForm(forms.ModelForm):
 
     def clean_ordem_blocos(self):
         val = (self.cleaned_data.get("ordem_blocos") or "").strip()
-        return val or "publicidade,gancho,titulo,preco,cupom,sinais,link,aviso_comissao"
+        return val or ORDEM_BLOCOS_PADRAO
 
     def clean(self):
         dados = super().clean()

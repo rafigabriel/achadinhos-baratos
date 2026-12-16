@@ -103,6 +103,7 @@ class Etapa7ExtensaoMobileRadarTests(TestCase):
             "preco": "R$ 89,90",
             "categoria": "Eletrônicos",
             "url_afiliado": "https://meli.la/2TesteEtapa7",
+            "canais_ids": [self.canal.pk],
             "aprovar_direto": True,
             "cupom": {
                 "codigo": "som20",
@@ -217,6 +218,7 @@ class Etapa7ExtensaoMobileRadarTests(TestCase):
                 "titulo": "Copo Térmico Inox 1200ml",
                 "preco": "34,98",
                 "categoria": "Casa e cozinha",
+                "canais_ids": [self.canal.pk],
                 "aprovar_direto": True,
             },
             transporte_shopee=transporte_sh_falso,
@@ -345,6 +347,7 @@ class Etapa7ExtensaoMobileRadarTests(TestCase):
                 "preco": "45,90",
                 "categoria": "Casa",
                 "url_afiliado": "https://meli.la/2LumLed",
+                "canais_ids": [self.canal.pk],
                 "modo_fila": "aprovar",
             },
         )
