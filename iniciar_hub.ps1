@@ -13,8 +13,8 @@ Write-Host "===============================================" -ForegroundColor Cy
 
 # Opcional: loop contínuo do Motor 24h.
 if ($IncluirMotorLoop) {
-    Write-Host "[Extra] Iniciando loop contínuo do Motor 24h (intervalo 60s)..." -ForegroundColor Yellow
-    Start-Process -FilePath ".\.venv\Scripts\python.exe" -ArgumentList "manage.py rodar_motor --executar --intervalo-ciclo 60" -WorkingDirectory $Raiz -WindowStyle Hidden
+    Write-Host "[Extra] Iniciando loop contínuo do Motor 24h (intervalo 15s)..." -ForegroundColor Yellow
+    Start-Process -FilePath ".\.venv\Scripts\python.exe" -ArgumentList "manage.py rodar_motor --executar --intervalo-ciclo 15" -WorkingDirectory $Raiz -WindowStyle Hidden
 }
 
 # runserver também inicia a ponte do WhatsApp.

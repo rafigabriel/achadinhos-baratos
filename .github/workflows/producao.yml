@@ -1,0 +1,50 @@
+name: Validar instalação dedicada
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  producao:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: testes-efemeros
+          POSTGRES_DB: laboratorio
+        ports:
+          - 5432:5432
+        options: --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: node --test whatsapp_bridge/reconexao.test.js extensao_chrome/popup.test.js
+      - run: python -m pip install -r requirements-prod.txt
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test --noinput
+        env:
+          ACHADINHOS_BANCO: postgresql
+          PGDATABASE: laboratorio
+          PGUSER: postgres
+          PGPASSWORD: testes-efemeros
+          PGHOST: 127.0.0.1
+      - name: Criar ambiente descartável
+        run: |
+          python deploy/cliente.py piloto piloto.example.org 18321
+          docker compose --env-file clientes/piloto.env config --quiet
+          docker compose --env-file clientes/piloto.env up --build --wait --wait-timeout 240
+      - name: Verificar painel, estáticos, pausa inicial, motor e backup
+        run: |
+          curl -fsS -H 'Host: piloto.example.org' -H 'X-Forwarded-Proto: https' http://127.0.0.1:18321/saude/
+          curl -fsS -H 'Host: piloto.example.org' -H 'X-Forwarded-Proto: https' http://127.0.0.1:18321/static/catalogo/hub/hub.css > /dev/null
+          docker compose --env-file clientes/piloto.env exec -T web python manage.py shell -c 'from catalogo.models import ConfiguracaoMotor; assert ConfiguracaoMotor.obter().pausa_global'
+          docker compose --env-file clientes/piloto.env exec -T web python manage.py saude_motor
+          docker compose --env-file clientes/piloto.env exec -T backup sh /backup.sh agora
+      - if: failure()
+        run: docker compose --env-file clientes/piloto.env logs --tail 80
+      - if: always()
+        run: docker compose --env-file clientes/piloto.env down --volumes

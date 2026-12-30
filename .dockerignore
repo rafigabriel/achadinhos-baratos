@@ -1,0 +1,14 @@
+**
+!requirements.txt
+!requirements-prod.txt
+!manage.py
+!achadinhos/
+!achadinhos/**
+!catalogo/
+!catalogo/**
+**/__pycache__/
+**/*.pyc
+**/.env*
+**/*.sqlite3*
+catalogo/tests/
+catalogo/test_*.py

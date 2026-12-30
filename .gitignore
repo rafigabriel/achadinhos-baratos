@@ -8,3 +8,8 @@ __pycache__/
 !.env.example
 .whatsapp_session/
 whatsapp_bridge/node_modules/
+clientes/
+*.env
+*.dump
+staticfiles/
+.vscode/
