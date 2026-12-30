@@ -2,13 +2,14 @@
   "manifest_version": 3,
   "name": "Achadinhos 24h · Captura 1-Clique",
   "short_name": "Achadinhos 24h",
-  "version": "1.0.0",
-  "description": "Captura ofertas, links afiliados (meli.la / s.shopee.com.br) e cupons em 1 clique para o seu motor local Achadinhos 24h.",
+  "version": "1.1.0",
+  "description": "Captura ofertas, links afiliados (meli.la / s.shopee.com.br) e cupons em 1 clique para o seu Hub Achadinhos 24h.",
   "permissions": [
     "activeTab",
     "scripting",
     "storage"
   ],
+  "optional_host_permissions": ["https://*/*"],
   "host_permissions": [
     "http://127.0.0.1:8000/*",
     "http://localhost:8000/*"

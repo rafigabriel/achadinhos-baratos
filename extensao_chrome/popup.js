@@ -264,8 +264,14 @@ function mostrarResultado(sucesso, titulo, linhasExtras = [], previaTexto = "") 
 async function carregarConfigLocal() {
   return new Promise((resolve) => {
     chrome.storage.local.get(["baseUrl", "token"], (itens) => {
-      ESTADO.baseUrl = (itens.baseUrl || "http://127.0.0.1:8000").replace(/\/+$/, "");
-      ESTADO.token = (itens.token || "").trim();
+      try {
+        ESTADO.baseUrl = origemHub(itens.baseUrl || "http://127.0.0.1:8000");
+        ESTADO.token = (itens.token || "").trim();
+      } catch {
+        ESTADO.baseUrl = "http://127.0.0.1:8000";
+        ESTADO.token = "";
+        el("painel-cfg").classList.remove("hidden");
+      }
       el("cfg-url").value = ESTADO.baseUrl;
       el("cfg-token").value = ESTADO.token;
       resolve();
@@ -273,14 +279,30 @@ async function carregarConfigLocal() {
   });
 }
 
+function origemHub(valor) {
+  const url = new URL(valor);
+  const local = ["http://localhost:8000", "http://127.0.0.1:8000"].includes(url.origin);
+  if ((!local && url.protocol !== "https:") || url.username || url.password ||
+      url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Informe o endereço HTTPS do Hub ou use o endereço local padrão.");
+  }
+  return url.origin;
+}
+
 async function salvarConfigLocal() {
-  const novaUrl = (el("cfg-url").value || "http://127.0.0.1:8000").trim().replace(/\/+$/, "");
-  const novoToken = (el("cfg-token").value || "").trim();
-  ESTADO.baseUrl = novaUrl;
+  const origem = origemHub(el("cfg-url").value.trim() || "http://127.0.0.1:8000");
+  const novoToken = el("cfg-token").value.trim();
+  if (origem !== ESTADO.baseUrl && novoToken && novoToken === ESTADO.token) {
+    throw new Error("Informe o token da nova instalação antes de trocar o endereço.");
+  }
+  if (origem.startsWith("https://")) {
+    if (!novoToken) throw new Error("Informe o token desta instalação.");
+    const permitido = await chrome.permissions.request({ origins: [origem + "/*"] });
+    if (!permitido) throw new Error("O acesso ao domínio do Hub não foi autorizado.");
+  }
+  await chrome.storage.local.set({ baseUrl: origem, token: novoToken });
+  ESTADO.baseUrl = origem;
   ESTADO.token = novoToken;
-  return new Promise((resolve) => {
-    chrome.storage.local.set({ baseUrl: novaUrl, token: novoToken }, resolve);
-  });
 }
 
 function cabecalhosApi() {
@@ -342,6 +364,7 @@ async function consultarContextoMotor() {
   try {
     const resp = await fetch(`${ESTADO.baseUrl}/api/extensao/contexto/`, {
       method: "GET",
+      redirect: "error",
       headers: cabecalhosApi(),
     });
     const dados = await resp.json();
@@ -478,6 +501,7 @@ async function enviarCaptura(aprovarDireto) {
   try {
     const resp = await fetch(`${ESTADO.baseUrl}/api/extensao/capturar/`, {
       method: "POST",
+      redirect: "error",
       headers: cabecalhosApi(),
       body: JSON.stringify(payload),
     });
@@ -499,7 +523,7 @@ async function enviarCaptura(aprovarDireto) {
     mostrarResultado(true, `Oferta salva (${dados.anuncio_id})!`, linhas, primeiraPrevia);
     await consultarContextoMotor();
   } catch (_) {
-    mostrarResultado(false, "Não foi possível conectar ao motor local.", [
+    mostrarResultado(false, "Não foi possível conectar ao Hub.", [
       "Verifique se 'manage.py runserver' está aberto no PC.",
     ]);
   } finally {
@@ -526,6 +550,7 @@ async function enviarCupomAvulso(ev) {
   try {
     const resp = await fetch(`${ESTADO.baseUrl}/api/extensao/cupons/`, {
       method: "POST",
+      redirect: "error",
       headers: cabecalhosApi(),
       body: JSON.stringify(payload),
     });
@@ -541,7 +566,7 @@ async function enviarCupomAvulso(ev) {
     el("cp-codigo").value = "";
     el("cp-valor").value = "";
   } catch (_) {
-    mostrarResultado(false, "Falha de conexão com o motor local.");
+    mostrarResultado(false, "Falha de conexão com o Hub.");
   }
 }
 
@@ -557,7 +582,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   el("btn-salvar-cfg").addEventListener("click", async () => {
-    await salvarConfigLocal();
+    try {
+      await salvarConfigLocal();
+    } catch (erro) {
+      mostrarResultado(false, erro.message);
+      return;
+    }
     el("painel-cfg").classList.add("hidden");
     await consultarContextoMotor();
   });

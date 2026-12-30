@@ -11,6 +11,7 @@ import makeWASocket, {
 import pino from "pino";
 import QRCode from "qrcode";
 import { temPareamento, tratarQueda } from "./reconexao.js";
+import { conteudoOferta, modoConteudo } from "./vitrine.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT_DIR = path.resolve(__dirname, "..");
@@ -32,7 +33,7 @@ function carregarDotenvRaiz() {
     ) {
       valor = valor.slice(1, -1);
     }
-    if (chave && !(chave in process.env)) {
+    if (["ACHADINHOS_WHATSAPP_PORT", "ACHADINHOS_WHATSAPP_TOKEN"].includes(chave) && !(chave in process.env)) {
       process.env[chave] = valor;
     }
   }
@@ -373,7 +374,7 @@ const server = http.createServer(async (req, res) => {
       } catch {}
       const enviado = await sock.sendMessage(jid, { text: texto });
       const msgId = enviado?.key?.id || "";
-      return responderJson(res, 200, { ok: true, message_id: msgId });
+      return responderJson(res, 200, { ok: true, message_id: msgId, delivery_mode: "text" });
     }
 
     if (req.method === "POST" && rota === "/send-media") {
@@ -400,13 +401,15 @@ const server = http.createServer(async (req, res) => {
         await sock.sendPresenceUpdate("composing", jid);
       } catch {}
       await atrasoHumanoMs(1300, 2400);
-      const enviado = await sock.sendMessage(jid, {
-        image: bufferImg,
-        caption: legenda,
-        mimetype: "image/jpeg",
-      });
+      const conexao = sock;
+      const conteudo = await conteudoOferta(legenda, bufferImg, conexao.waUploadToServer);
+      const enviado = await conexao.sendMessage(jid, conteudo);
       const msgId = enviado?.key?.id || "";
-      return responderJson(res, 200, { ok: true, message_id: msgId });
+      return responderJson(res, 200, {
+        ok: true,
+        message_id: msgId,
+        delivery_mode: modoConteudo(conteudo),
+      });
     }
 
     if (req.method === "POST" && rota === "/edit-text") {
