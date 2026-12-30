@@ -13,6 +13,10 @@ Com o banco migrado, o usuário administrativo criado e o servidor em execução
 
 A edição direta de observações passadas permanece bloqueada no painel: importação JSON, coleta MLB e entrada assistida passam pelo mesmo serviço transacional para preservar o histórico.
 
+## Conexão do WhatsApp
+
+Em **Grupos**, confira o provedor indicado no formulário e conecte o aparelho. Ao trocar de provedor ou de instância, use **Confirmar conexão** para cada grupo. A confirmação mantém o grupo pausado. Confira a fila antes de clicar em **Ativar envios**. Consulte o [guia do motor e da Evolution API](MOTOR_E_WHATSAPP.md) para configurar o serviço e entender os grupos restritos.
+
 ## Configurar contas de afiliado, canais de destino e janelas do motor
 
 1. Em **Contas de afiliado**, cadastre suas contas do Mercado Livre e da Shopee informando o nome e, se desejar, a etiqueta padrão ou identificador no portal.

@@ -24,15 +24,18 @@
 | `catalogo/motor.py` e `admin_motor.py` | Auto-abastecimento de fila vazia por buscas multi-grupo, janelas/meia-noite/fuso, cota diária, piso de 60s por canal/remetente, projeção de fila e despacho com lock durável. |
 | `catalogo/management/commands/` | Comandos `importar_ofertas`, `coletar_mercado_livre`, `conciliar_telegram` e `rodar_motor`. |
 | `catalogo/curadoria.py` | Mediana diária de 30 dias, geração de frases verificáveis e mensagem padrão, diagnóstico de prontidão, frescor em minutos/horas, bloqueio de data futura e quarentena estrita ou editorial por canal. |
+| `catalogo/automacao_hub.py` e `servico_motor.py` | Controle pelo painel, sinal de vida, atendimento das solicitações e exclusão entre processos locais. |
+| `catalogo/entregas.py` | Seleção de transporte, preparação da imagem, envio de texto, foto e testes de conexão. |
+| `catalogo/whatsapp.py` e `catalogo/provedores/` | Interface comum para a ponte local e a Evolution API v2. Identidade de conexão por grupo. |
 | `catalogo/telegram.py` | Cliente HTTP padrão (`urllib.request`) para `sendMessage` e `editMessageText` na Telegram Bot API, diferenciando falha definitiva (4xx) de falha incerta e ocultando o token em erros. |
 | `catalogo/servicos.py` | Operações transacionais de observação, vínculo de link, curadoria, aprovação, reserva durável pré-envio, publicação (manual e Telegram), conciliação de incerteza, descarte e encerramento. |
 | `catalogo/models.py` e `migrations/` | Modelos de catálogo, coletas, afiliados, publicações e motor, máquina de estados e restrições de integridade no banco. |
 | `catalogo/forms.py`, `admin.py` e `templates/` | Painel administrativo de catálogo, coletas, motor, entrada assistida, links de afiliado, buscas multi-grupo e fila de curadoria. |
-| `catalogo/tests/` e `catalogo/test_importacao.py` | Suíte automatizada consolidada (63 testes) cobrindo catálogo, conector ML, coleta, piloto, afiliados, curadoria, motor (incluindo fila vazia multi-grupo, piso 60s e repetição estrita), painel/permissões e importação. |
+| `catalogo/tests/` e `catalogo/test_importacao.py` | Suíte automatizada cobrindo catálogo, conector ML, coleta, piloto, afiliados, curadoria, motor (incluindo fila vazia multi-grupo, piso 60s e repetição estrita), painel/permissões e importação. |
 
 ## Decisões arquiteturais vigentes
 
-- **Operação para uso próprio (sem escopo SaaS).** O projeto é a máquina pessoal do operador para gerar renda com comissões de afiliado, sem multi-inquilino, planos pagos ou telas comerciais de assinatura.
+- **Uma operação por instalação.** A pessoa afiliada pode operar o projeto localmente ou usar um Hub hospedado com banco, domínio e integrações dedicados. Usuários de uma mesma instalação compartilham os dados do cliente.
 - **Arquitetura híbrida realista por marketplace (API 24h + Extensão Chrome).** Na **Shopee**, a Open API oficial permite busca de ofertas e geração de links curtos em servidor 24h com navegador fechado. No **Mercado Livre** e na **Amazon**, como não há API pública de emissão de links curtos para qualquer conta, a operação combina **coleta/reconferência de preço** com **captura em 1 clique por Extensão Chrome** (usando a sessão autenticada do afiliado para gerar links e importar cupons periodicamente, abastecendo o estoque da fila).
 - **Imutabilidade do histórico, piso de 60s e repetição controlável.** `Oferta` e `Observacao` preservam histórico por instante. `CanalDestino` impõe no banco `intervalo_minimo_segundos >= 60` e permite travar repetição por anúncio inteiro sem exceção de queda (`escopo_quarentena="anuncio"`, `permitir_republicacao_queda=False`) ou permitir republicação editorial com queda $\ge 10\%$.
 - **Reserva durável pré-envio e proteção contra duplicidade.** Antes de abrir chamada externa, o envio grava `estado = envio_incerto` e `envio_reservado_em` com `transaction.atomic(durable=True)`, retendo falhas de rede/processo até conciliação explícita.
@@ -47,6 +50,22 @@
 - Para um envio imediato, o motor aprova e reserva na mesma transação. Uma recusa no planejamento desfaz a aprovação. O admin aguarda o commit do formulário antes de chamar o motor. Resposta incerta exige conferência humana.
 
 A migração e a recuperação das aprovações anteriores estão no [guia de atualização](../README.md#atualização-da-fila-para-quem-já-usa-o-hub).
+
+### Separação dos serviços em 16 de dezembro de 2026
+
+O Hub grava as decisões em banco. No modo externo, o processo iniciado por `rodar_motor` processa as buscas solicitadas e conduz o ciclo de publicação. A simulação, a edição, o teste de conexão e a entrega imediata solicitada pelo operador continuam síncronos. O envio imediato passa pelo mesmo planejamento e pela reserva durável. A lista de provedores disponíveis fica em `catalogo/whatsapp.py`. Cada adaptador implementa `ProvedorWhatsApp`. O motor recebe a confirmação ou a classificação do erro pelo serviço de entregas.
+
+A migração 0022 registra em cada grupo a identificação da conexão aceita. A ponte padrão mantém o valor vazio por compatibilidade. Para uma instância Evolution, usa-se o resumo SHA-256 da configuração pública de roteamento, sem a chave de API. Uma troca exige confirmar novamente o grupo e revisar mensagens aprovadas para a conexão anterior. Essa identificação não verifica uma troca de conta feita dentro da mesma instância.
+
+A [configuração operacional](MOTOR_E_WHATSAPP.md) assume um banco local, uma instalação e um diretório temporário compartilhado. O perfil de produção descrito abaixo usa PostgreSQL para coordenar os processos.
+
+### Etapa 2.3 em 17 de dezembro de 2026
+
+O [perfil de produção](PRODUCAO.md) dedica uma implantação completa a cada cliente. O endereço do site é fixo e o painel e o motor exigem o vínculo de cliente e domínio registrado no banco. Toda pessoa com acesso ao mesmo Hub compartilha o catálogo dessa instalação. As permissões de operador e de administrador são distintas.
+
+O PostgreSQL coordena o processo contínuo e cada tentativa de envio por meio de travas consultivas de sessão em conexões dedicadas. O motor mantém uma sessão de controle, além da conexão de trabalho. Cada chamada de entrega em andamento mantém outra sessão apenas durante o transporte. SQLite continua com travas de arquivo. As consultas com relações opcionais travam a linha de publicação com `select_for_update(of=("self",))`.
+
+O serviço `preparar` aplica migrações e vincula o banco antes do início dos processos. O Gunicorn serve a aplicação, o WhiteNoise serve os estáticos, o Caddy no host termina o HTTPS e o serviço `backup` grava cópias diárias. Os testes de produção cobrem autenticação, limites e bloqueio de troca indevida de instalação. A validação em contêineres está em `.github/workflows/producao.yml`.
 
 ## Roteiro de produto do Motor Pessoal 24h
 
