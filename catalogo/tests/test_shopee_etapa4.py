@@ -273,7 +273,7 @@ class ShopeeEtapa4Tests(TestCase):
             }}}
 
         coletar_fontes_automaticas_do_motor(agora=self.dia1, transporte_shopee=transporte)
-        abastecer_fila_pelas_buscas(agora=self.dia1)
+        abastecer_fila_pelas_buscas(agora=self.dia1, emitir_links_shopee=True, transporte_shopee=transporte)
         self.assertEqual(paginas, [1, 2, 3])
         coleta = ExecucaoColeta.objects.get(pk=busca.identificador_coleta_automatica(self.dia1))
         self.assertEqual(coleta.proxima_pagina_shopee, 4)
@@ -286,7 +286,7 @@ class ShopeeEtapa4Tests(TestCase):
 
         rodada = self.dia1 + timedelta(minutes=10)
         coletar_fontes_automaticas_do_motor(agora=rodada, transporte_shopee=transporte)
-        abastecer_fila_pelas_buscas(agora=rodada)
+        abastecer_fila_pelas_buscas(agora=rodada, emitir_links_shopee=True, transporte_shopee=transporte)
         self.assertEqual(paginas, [1, 2, 3, 4])
         self.assertEqual(ExecucaoColeta.objects.get(pk=busca.identificador_coleta_automatica(rodada)).proxima_pagina_shopee, 1)
         self.assertEqual(Publicacao.objects.filter(estado=EstadoPublicacao.APROVADA).count(), 2)
@@ -369,7 +369,11 @@ class ShopeeEtapa4Tests(TestCase):
 
         def transporte_shopee_2_dias(query, variables=None):
             if "productOfferV2" in query:
-                self.assertIn('keyword: "produtos para cozinha"', query)
+                if "itemId:" in query:
+                    self.assertNotIn("keyword:", query)
+                    self.assertIn("shopId:", query)
+                else:
+                    self.assertIn('keyword: "produtos para cozinha"', query)
                 if rodada_api["dia"] == 1:
                     nodos = [
                         {

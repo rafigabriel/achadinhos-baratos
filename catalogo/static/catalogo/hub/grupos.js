@@ -8,6 +8,7 @@
   const estadoWhatsApp = byId("wa-estado");
   let tipoAnterior = tipo.value;
   let consulta;
+  let validadeQr = 0;
 
   function mostrarAplicativo() {
     byId("grupo-whatsapp").hidden = tipo.value !== "whatsapp";
@@ -38,13 +39,27 @@
   }
 
   function atualizarWhatsApp(whatsapp, grupos) {
-    estadoWhatsApp.textContent = whatsapp.connected ? "WhatsApp conectado"
-      : !whatsapp.bridge_online ? "WhatsApp indisponível. Verifique se o Hub está aberto no computador."
-      : whatsapp.last_error || (whatsapp.state === "qr_ready" ? "Escaneie o QR Code com o celular." : "Aguardando conexão do WhatsApp.");
+    // A Evolution só retorna o QR em /connect. A consulta de estado não deve apagá-lo.
+    const imagem = byId("wa-qr-imagem");
+    if (whatsapp.qr_data_url) {
+      imagem.src = whatsapp.qr_data_url;
+      validadeQr = Date.now() + 60000;
+    }
+    const mostrarQr = whatsapp.bridge_online && !whatsapp.connected && (
+      whatsapp.qr_data_url || (whatsapp.provedor === "evolution" && validadeQr > Date.now())
+    );
+    if (!mostrarQr) {
+      imagem.removeAttribute("src");
+      validadeQr = 0;
+    }
+    byId("wa-qr").hidden = !mostrarQr;
+    estadoWhatsApp.textContent = whatsapp.last_error || (whatsapp.connected ? "WhatsApp conectado"
+      : !whatsapp.bridge_online ? "WhatsApp indisponível. Confira o serviço configurado."
+      : mostrarQr ? "Escaneie o QR Code com o celular."
+      : whatsapp.state === "needs_pairing" ? "Clique em Conectar WhatsApp para obter outro QR Code."
+      : "Aguardando conexão do WhatsApp.");
     byId("wa-conectar").textContent = whatsapp.connected ? "Reconectar WhatsApp" : "Conectar WhatsApp";
-    byId("wa-qr").hidden = !whatsapp.qr_data_url;
-    if (whatsapp.qr_data_url) byId("wa-qr-imagem").src = whatsapp.qr_data_url;
-    if (whatsapp.connected || !whatsapp.bridge_online || ["needs_pairing", "disconnected"].includes(whatsapp.state)) {
+    if (whatsapp.connected || !whatsapp.bridge_online || (!mostrarQr && ["needs_pairing", "disconnected"].includes(whatsapp.state))) {
       clearInterval(consulta);
     }
     if (Array.isArray(grupos)) {
@@ -60,7 +75,7 @@
 
   async function buscarWhatsApp() {
     try {
-      const resposta = await fetch(`${form.dataset.status}?incluir_grupos=1`);
+      const resposta = await fetch(`${form.dataset.status}?incluir_grupos=1`, {cache: "no-store"});
       if (!resposta.ok) throw new Error();
       const dados = await resposta.json();
       atualizarWhatsApp(dados.whatsapp, dados.grupos);

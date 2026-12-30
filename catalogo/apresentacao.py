@@ -30,7 +30,7 @@ def sem_ia_externa():
 
 VARIAVEL_GEMINI_API_KEY = "ACHADINHOS_GEMINI_API_KEY"
 VARIAVEL_GEMINI_MODEL = "ACHADINHOS_GEMINI_MODEL"
-MODELO_GEMINI_PADRAO = "gemini-2.5-flash"
+MODELO_GEMINI_PADRAO = "gemini-3.5-flash-lite"
 DESCONTO_FORTE_PERCENTUAL = 40
 EMOJIS_GANCHO = re.compile(r"[\u2600-\u27bf\ufe0f\u200d\U0001f1e6-\U0001f1ff\U0001f300-\U0001faff]+")
 GANCHO_NEUTRALIZADOR = "Um aliado para controlar odores no dia a dia"
@@ -148,6 +148,15 @@ TERMOS_RUIDO_SEO_TITULO: tuple[str, ...] = (
     "lancamento",
     "100% original",
     "alta qualidade",
+    "melhor custo benefício",
+    "melhor custo beneficio",
+    "custo benefício",
+    "custo beneficio",
+    "cores disponíveis",
+    "cores disponiveis",
+    "várias cores",
+    "varias cores",
+    "produto novo",
 )
 
 GANCHOS_POR_PALAVRA_CHAVE: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -374,14 +383,51 @@ def gemini_api_configurada() -> bool:
     return bool(os.environ.get(VARIAVEL_GEMINI_API_KEY, "").strip())
 
 
+_CAUDA_TRUNCADA_TITULO = re.compile(
+    r"(?:\s+[-|•/,]+|\s+(?:[àa]\s+prova|de\s+alta|de\s+f[áa]cil|para\s+[oa]s?|para\s+seus?|para\s+suas?|"
+    r"com\s+[oa]s?|sem\s+[oa]s?|para|pra|pro|com|sem|por|de|da|do|das|dos|em|no|na|nos|nas|e|ou|a|o|que|mais|super|ultra))+$",
+    re.I,
+)
+_TOKENS_MODELO_TITULO = re.compile(
+    r"\b(?:[a-z]{1,4}\d+[a-z0-9-]*|\d+[a-z]{1,4}|tws|bluetooth|usb|led|rgb|hd|4k|uhd|nfc|wifi|wi-fi|bivolt)\b",
+    re.I,
+)
+
+
+def _tokens_criticos_titulo(texto: str) -> tuple[list[str], list[str], set[str]]:
+    numeros = re.findall(r"\d+", texto)
+    specs = _especificacoes(texto)
+    modelos = {m.lower() for m in _TOKENS_MODELO_TITULO.findall(texto)}
+    return numeros, specs, modelos
+
+
+def _preserva_dados_titulo(candidato: str, referencia: str) -> bool:
+    if len(candidato) < 12:
+        return False
+    num_c, spec_c, mod_c = _tokens_criticos_titulo(candidato)
+    num_r, spec_r, mod_r = _tokens_criticos_titulo(referencia)
+    return num_c == num_r and spec_c == spec_r and mod_r.issubset(mod_c)
+
+
+def _remover_cauda_truncada(texto: str, referencia: str) -> str:
+    limpo = texto.strip(" -|•/,.:;")
+    for _ in range(3):
+        proximo = _CAUDA_TRUNCADA_TITULO.sub("", limpo).strip(" -|•/,.:;")
+        if not proximo or proximo == limpo or not _preserva_dados_titulo(proximo, referencia):
+            break
+        limpo = proximo
+    return limpo
+
+
 def limpar_titulo_seo_deterministico(titulo: str, *, limite_chars: int = 92) -> str:
-    """Remove spam de SEO comum em marketplaces preservando medidas, kit, voltagem e modelo."""
+    """Remove spam de SEO e caudas truncadas preservando medidas, kit, voltagem e modelo."""
     texto = re.sub(r"\s+", " ", (titulo or "").strip())
     if not texto:
         return ""
     for termo in TERMOS_RUIDO_SEO_TITULO:
         texto = re.sub(rf"(?i)\b{re.escape(termo)}\b", " ", texto)
     texto = re.sub(r"\s*[|•/\\-]{2,}\s*", " ", texto)
+    texto = re.sub(r"\s*[|•]\s*", " ", texto)
     texto = re.sub(r"\s+", " ", texto).strip(" -|•/,.")
 
     # Remove palavras repetidas consecutivas ou duplicadas de cauda de SEO sem apagar números/unidades.
@@ -414,10 +460,13 @@ def limpar_titulo_seo_deterministico(titulo: str, *, limite_chars: int = 92) -> 
                 reconstruido.append(tok.capitalize())
         resultado = " ".join(reconstruido)
 
+    resultado = _remover_cauda_truncada(resultado, resultado)
+
     if len(resultado) > limite_chars:
         cortado = resultado[:limite_chars].rsplit(" ", 1)[0].strip(" -|•/,.")
         curto = cortado if len(cortado) >= 18 else resultado[:limite_chars].strip()
-        if re.findall(r"\d+", curto) == re.findall(r"\d+", resultado) and _especificacoes(curto) == _especificacoes(resultado):
+        curto = _remover_cauda_truncada(curto, resultado)
+        if _preserva_dados_titulo(curto, resultado):
             resultado = curto
     return resultado
 

@@ -27,12 +27,16 @@ class Command(BaseCommand):
             default="",
             help="Nome da categoria para classificar as ofertas no catálogo (ex.: Casa e cozinha).",
         )
+        parser.add_argument("--categoria-shopee-id", type=int, help="ID oficial da categoria na Shopee.")
+        parser.add_argument("--desconto-minimo", type=int, help="Desconto mínimo na loja em porcentagem.")
+        parser.add_argument("--vendas-minimas", type=int, help="Mínimo de vendas informadas pela Shopee.")
+        parser.add_argument("--avaliacao-minima", help="Avaliação mínima até 5.")
         parser.add_argument(
             "--ordenacao",
             type=int,
-            choices=[1, 2, 4, 5],
+            choices=[1, 2, 4, 5, 6],
             default=2,
-            help="1=Relevância, 2=Mais vendidos (padrão), 4=Menor preço, 5=Maior comissão.",
+            help="1=Relevância, 2=Mais vendidos (padrão), 4=Menor preço, 5=Maior comissão, 6=Maior pontuação.",
         )
         parser.add_argument(
             "--limite",
@@ -95,6 +99,11 @@ class Command(BaseCommand):
                 coleta_id=opcoes["coleta_id"],
                 keyword=opcoes["termo"],
                 categoria_destino=opcoes["categoria"],
+                categoria_shopee_id=opcoes["categoria_shopee_id"],
+                desconto_minimo_percentual=opcoes["desconto_minimo"],
+                vendas_minimas=opcoes["vendas_minimas"],
+                avaliacao_minima=self._converter_decimal(opcoes["avaliacao_minima"], "--avaliacao-minima"),
+                considerar_cupom_no_preco_maximo=True,
                 sort_type=opcoes["ordenacao"],
                 limite=opcoes["limite"],
                 preco_maximo=preco_max,

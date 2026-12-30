@@ -14,14 +14,14 @@
 
     <div class="filter-grid">
       <div class="field keyword-field">
-        <label for="sh-keyword">Produto ou categoria</label>
+        <label for="sh-keyword">Palavra-chave</label>
           <input type="text" id="sh-keyword" placeholder="Ex.: saco a vácuo, conjunto feminino, air fryer..." value="organizador casa">
       </div>
       <div class="field">
         <label for="sh-sort">Ordenar por</label>
           <select id="sh-sort">
           {% for val, rotulo in ordenacoes_shopee %}
-            <option value="{{ val }}" {% if val == 2 %}selected{% endif %}>{{ rotulo }}</option>
+            <option value="{{ val }}" {% if val == ordem_padrao %}selected{% endif %}>{{ rotulo }}</option>
           {% endfor %}
         </select>
       </div>
@@ -32,6 +32,22 @@
       <div class="field">
         <label for="sh-comissao-min">Comissão mínima (%)</label>
           <input type="text" id="sh-comissao-min" inputmode="decimal" placeholder="Ex.: 8">
+      </div>
+      <div class="field">
+        <label for="sh-cat">ID da categoria Shopee</label>
+        <input type="number" min="1" max="2147483647" id="sh-cat" placeholder="Opcional">
+      </div>
+      <div class="field">
+        <label for="sh-desconto">Desconto mínimo na loja (%)</label>
+        <input type="number" min="1" max="99" id="sh-desconto" placeholder="Ex.: 15">
+      </div>
+      <div class="field">
+        <label for="sh-nota">Avaliação mínima (até 5)</label>
+        <input type="text" inputmode="decimal" id="sh-nota" placeholder="Ex.: 4,5">
+      </div>
+      <div class="field">
+        <label for="sh-vendas">Vendas mínimas</label>
+        <input type="number" min="1" id="sh-vendas" placeholder="Ex.: 100">
       </div>
       <div class="field">
         <label for="sh-limite">Quantidade de ofertas</label>
@@ -273,16 +289,32 @@
 {% if aba == 'shopee' %}
 <script>
   let ultimasOfertasShopee = [];
+  document.getElementById("sh-canal-alvo").addEventListener("change", () => {
+    if (!ultimasOfertasShopee.length) return;
+    ultimasOfertasShopee = [];
+    document.getElementById("sh-grid-resultados").replaceChildren();
+    document.getElementById("sh-status-bar").textContent = "Grupo alterado. Busque novamente para aplicar as preferências.";
+  });
 
   function selecionarNichoShopee(kw) {
     document.getElementById("sh-keyword").value = kw;
     executarGarimpoShopee();
   }
 
+  function usarCategoriaShopee(id) {
+    document.getElementById("sh-cat").value = id;
+    document.getElementById("sh-keyword").value = "";
+    document.getElementById("sh-cat").focus();
+  }
+
   function lerFiltrosShopee() {
     return {
       keyword: document.getElementById("sh-keyword").value.trim(),
       sort_type: document.getElementById("sh-sort").value,
+      categoria_shopee_id: document.getElementById("sh-cat").value,
+      desconto_minimo_percentual: document.getElementById("sh-desconto").value,
+      avaliacao_minima: document.getElementById("sh-nota").value,
+      vendas_minimas: document.getElementById("sh-vendas").value,
       preco_maximo: document.getElementById("sh-preco-max").value.trim(),
       comissao_minima: document.getElementById("sh-comissao-min").value.trim(),
       limite: document.getElementById("sh-limite").value,
@@ -303,9 +335,13 @@
 
     try {
       const res = await HubUI.postJson("{% url 'hub_api_garimpar_shopee' %}", filtros);
+      if (filtros.canal_id !== document.getElementById("sh-canal-alvo").value) {
+        status.textContent = "Grupo alterado. Busque novamente para aplicar as preferências.";
+        return;
+      }
       ultimasOfertasShopee = res.ofertas || [];
       status.innerHTML = `Encontradas <strong>${res.total}</strong> ofertas elegíveis com comissão ativa` +
-        (res.ignorados_total ? ` (${res.ignorados_total} filtradas fora do critério).` : ".");
+        (res.ignorados_total ? `<details><summary>Ver ${res.ignorados_total} exclusões</summary><ul>${res.ignorados.map(m => "<li>" + HubUI.escapeHtml(m) + "</li>").join("")}</ul></details>` : ".");
 
       if (!ultimasOfertasShopee.length) {
         grid.innerHTML = `<div class="hub-card" style="grid-column:1/-1;text-align:center;color:var(--text-muted);">Nenhuma oferta encontrada para esse filtro. Tente ampliar o preço máximo ou mudar a palavra-chave.</div>`;
@@ -323,10 +359,24 @@
           </div>
           <div class="offer-body">
             <h3 class="offer-title" title="${HubUI.escapeHtml(item.titulo)}">${HubUI.escapeHtml(item.titulo_limpo || item.titulo)}</h3>
+            ${item.motivo_grupo ? `<p class="hub-help">${HubUI.escapeHtml(item.motivo_grupo)}</p>` : ""}
+            <details class="hub-help">
+              <summary>Pontuação <strong>${item.pontuacao}/100</strong> · Ver critérios</summary>
+              <ul>${item.motivos_pontuacao.map(m => "<li>" + HubUI.escapeHtml(m) + "</li>").join("")}</ul>
+            </details>
             <div class="offer-price-box">
               ${item.preco_original_fmt ? `<span class="price-old">R$ ${HubUI.escapeHtml(item.preco_original_fmt)}</span>` : ""}
-              <span class="price-now">R$ ${HubUI.escapeHtml(item.preco_fmt)}</span>
+              <span class="price-now">A partir de R$ ${HubUI.escapeHtml(item.preco_final_fmt)}</span>
             </div>
+            <div class="hub-help">
+              ${item.cupom ? "Sem cupom R$ " + HubUI.escapeHtml(item.preco_fmt) + " · " + HubUI.escapeHtml(item.cupom) + "<br>" : ""}
+              ${item.avaliacao ? "★ " + HubUI.escapeHtml(item.avaliacao) + " · " : ""}
+              ${item.estoque_confirmado ? "Estoque informado" : "Estoque não confirmado"}
+              ${item.maximo_fmt && item.maximo_fmt !== item.preco_fmt ? "<br>Variações até R$ " + HubUI.escapeHtml(item.maximo_fmt) : ""}
+            </div>
+            ${item.categorias.length ? `<div class="hub-help">Buscar na categoria
+              ${item.categorias.map(id => `<button type="button" class="chip" onclick="usarCategoriaShopee(${id})">${id}</button>`).join(" ")}
+            </div>` : ""}
             <div class="offer-commission-bar">
               <span>Comissão ${HubUI.escapeHtml(item.taxa_comissao)}%</span>
               <strong>+R$ ${HubUI.escapeHtml(item.ganho_estimado_fmt)}/venda</strong>
@@ -360,17 +410,7 @@
     try {
       const res = await HubUI.postJson("{% url 'hub_api_enviar_card_fila' %}", {
         plataforma: "shopee",
-        url: item.url,
-        anuncio_id: item.anuncio_id,
-        vendedor_id: item.vendedor_id,
-        titulo: item.titulo,
-        preco: item.preco,
-        preco_original: item.preco_original,
-        desconto_pct: item.desconto_pct,
-        taxa_comissao: item.taxa_comissao,
-        vendas: item.vendas,
-        categoria: item.categoria,
-        imagem_url: item.imagem_url,
+        card: item.card,
         canal_id: filtros.canal_id,
         aprovar_direto: filtros.aprovar_direto,
       });
@@ -388,6 +428,10 @@
     const filtros = lerFiltrosShopee();
     const params = new URLSearchParams({
       termo: filtros.keyword,
+      categoria_shopee_id: filtros.categoria_shopee_id,
+      desconto_minimo_percentual: filtros.desconto_minimo_percentual,
+      avaliacao_minima: filtros.avaliacao_minima,
+      vendas_minimas: filtros.vendas_minimas,
       preco_maximo: filtros.preco_maximo,
       comissao_minima_percentual: filtros.comissao_minima,
       ordenacao_shopee: filtros.sort_type,

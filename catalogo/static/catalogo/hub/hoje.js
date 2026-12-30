@@ -9,10 +9,12 @@
       const resposta = await fetch(painel.dataset.status);
       if (!resposta.ok) return;
       const dados = await resposta.json();
-      const ligada = !dados.pausada && (dados.servico_ativo || dados.iniciando);
-      estado.textContent = dados.pausada ? "Envios pausados" : dados.servico_ativo ? "Envios ativos"
+      const ligada = !dados.pausada && (dados.servico_ativo || dados.iniciando || dados.motor_externo);
+      estado.textContent = dados.pausada ? "Envios pausados" : dados.servico_ativo && dados.falhas_motor
+        ? "Motor em recuperação" : dados.servico_ativo ? "Envios ativos"
+        : dados.motor_externo ? "Aguardando o motor externo"
         : dados.iniciando ? "Aguardando o serviço de publicação" : "Automação desligada";
-      estado.dataset.active = String(!dados.pausada && dados.servico_ativo);
+      estado.dataset.active = String(!dados.pausada && dados.servico_ativo && !dados.falhas_motor);
       botao.textContent = ligada ? "Pausar automação" : "Ativar automação";
       form.elements.acao.value = ligada ? "pausar_automacao" : "ativar_automacao";
     } catch {

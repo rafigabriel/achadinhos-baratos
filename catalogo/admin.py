@@ -29,6 +29,7 @@ from .models import (
     CanalDestino,
     ConfiguracaoMotor,
     ContaAfiliado,
+    ConversaoShopee,
     Cupom,
     EstadoPublicacao,
     ExecucaoColeta,
@@ -290,6 +291,11 @@ class CanalDestinoAdmin(admin.ModelAdmin):
             },
         ),
         (
+            "Preferências de ofertas",
+            {"fields": ("termos_preferidos", "termos_excluidos", "preco_minimo_grupo",
+                        "preco_maximo_grupo", "ganho_minimo_shopee", "diversidade_posts")},
+        ),
+        (
             "Motor de horários, cadência e repetição",
             {
                 "fields": (
@@ -316,7 +322,8 @@ class CanalDestinoAdmin(admin.ModelAdmin):
                     "estilo_mensagem",
                     "ordem_blocos",
                     "enviar_foto",
-                    "usar_gancho_ia",
+                    "usar_gancho_ia", "limpar_titulo_ia", "nicho_editorial", "tom_editorial",
+                    "tamanho_abertura", "emojis_editoriais", "evitar_na_abertura", "limite_ia_diario", "modelo_ia",
                 )
             },
         ),
@@ -801,6 +808,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "link_afiliado",
             "gancho_criativo",
             "enviada_com_foto",
+            "modo_entrega",
             "motivo_selecao",
             "motivo_republicacao",
             "busca_origem",
@@ -830,6 +838,7 @@ class PublicacaoAdmin(admin.ModelAdmin):
             "link_afiliado",
             "gancho_criativo",
             "enviada_com_foto",
+            "modo_entrega",
             "motivo_selecao",
             "motivo_republicacao",
             "envio_reservado_em",
@@ -1023,3 +1032,39 @@ class PublicacaoAdmin(admin.ModelAdmin):
             return HttpResponseRedirect(url_edicao)
 
         return super().response_change(request, obj)
+
+
+@admin.register(ConversaoShopee)
+class ConversaoShopeeAdmin(admin.ModelAdmin):
+    list_display = (
+        "conversion_id",
+        "status",
+        "canal",
+        "sub_id_principal",
+        "comissao_total",
+        "valor_pedido",
+        "comprado_em",
+        "sincronizado_em",
+    )
+    list_filter = ("status", "canal")
+    search_fields = ("conversion_id", "sub_id_principal", "utm_content", "resumo_item")
+    readonly_fields = (
+        "conversion_id",
+        "status_bruto",
+        "status",
+        "canal",
+        "sub_id_principal",
+        "sub_ids",
+        "utm_content",
+        "comissao_total",
+        "comissao_liquida",
+        "valor_pedido",
+        "quantidade_itens",
+        "resumo_item",
+        "clicado_em",
+        "comprado_em",
+        "sincronizado_em",
+    )
+
+    def has_add_permission(self, request):
+        return False

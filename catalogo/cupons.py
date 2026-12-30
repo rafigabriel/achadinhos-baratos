@@ -135,7 +135,7 @@ def avaliar_cupom_em_oferta(
     )
 
 
-def calcular_cupom_publicacao(publicacao, observacao, agora):
+def calcular_cupom_publicacao(publicacao, observacao, agora, *, candidatos=None):
     """A escolha editorial acompanha a publicação até a reserva."""
     bruto = observacao.preco
     if publicacao.modo_cupom == "nenhum":
@@ -145,7 +145,7 @@ def calcular_cupom_publicacao(publicacao, observacao, agora):
         if not publicacao.cupom_id:
             return CalculoCupom(None, bruto, bruto, Decimal("0.00"), False, "Cupom selecionado removido.")
         return avaliar_cupom_em_oferta(publicacao.cupom, publicacao.oferta, **parametros)
-    return selecionar_melhor_cupom(publicacao.oferta, cupom_preferido=publicacao.cupom, **parametros)
+    return selecionar_melhor_cupom(publicacao.oferta, cupom_preferido=publicacao.cupom, candidatos=candidatos, **parametros)
 
 
 def selecionar_melhor_cupom(
@@ -154,19 +154,17 @@ def selecionar_melhor_cupom(
     preco_bruto: Decimal,
     categoria_atual: str | None = None,
     cupom_preferido: Cupom | None = None,
+    candidatos=None,
     agora: datetime | None = None,
 ) -> CalculoCupom:
     """Seleciona o cupom vigente elegível que entrega o menor preço final (ou avalia o preferido primeiro)."""
     instante = agora or timezone.now()
     bruto = _quantizar(Decimal(str(preco_bruto)))
 
-    candidatos = list(
-        Cupom.objects.filter(
-            plataforma=oferta.plataforma,
-            ativo=True,
-            somente_primeira_compra=False,
+    if candidatos is None:
+        candidatos = Cupom.objects.filter(
+            plataforma=oferta.plataforma, ativo=True, somente_primeira_compra=False,
         ).order_by("pk")
-    )
 
     melhor: CalculoCupom | None = None
     for cupom in candidatos:

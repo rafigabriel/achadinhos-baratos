@@ -1,20 +1,25 @@
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from statistics import median
 
 from django.conf import settings
+from django.db.models import OuterRef, Q, Subquery
 from django.utils import timezone
 from django.utils.formats import number_format
 
 from .apresentacao import (
     formatar_gancho_publicacao,
-    gerar_copy_conversao_oferta,
-    gerar_gancho_oferta,
+    EMOJIS_GANCHO,
     limpar_titulo_seo_deterministico,
 )
 from .cupons import calcular_cupom_publicacao, CalculoCupom, avaliar_cupom_em_oferta, selecionar_melhor_cupom
+from .preferencias import restricao_grupo
+from .relevancia import incompatibilidade_busca
 from .models import (
+    ESTADOS_PUBLICACAO_ABERTA,
+    Observacao,
     CanalDestino,
     Cupom,
     EstadoPublicacao,
@@ -65,6 +70,7 @@ class DiagnosticoPublicacao:
     deve_voltar_revisao: bool
     motivo_retorno_revisao: str
     motivo_republicacao: str
+    restricao_grupo: str = ""
 
     @property
     def pronta(self) -> bool:
@@ -77,12 +83,12 @@ def _quantizar_centavos(valor) -> Decimal:
 
 def calcular_historico_30_dias(oferta: Oferta, referencia_obs=None) -> ResumoHistoricoPreco:
     obs_ref = referencia_obs or oferta.observacoes.order_by("-observado_em").first()
-    if obs_ref is None:
+    if obs_ref is None or obs_ref.preco_minimo_shopee:
         return ResumoHistoricoPreco(None, 0, False, None, None)
 
     inicio = obs_ref.observado_em - timedelta(days=JANELA_HISTORICO_DIAS)
     amostras = oferta.observacoes.filter(
-        observado_em__gte=inicio,
+        preco_minimo_shopee=False, observado_em__gte=inicio,
         observado_em__lte=obs_ref.observado_em,
     ).values_list("observado_em", "preco")
 
@@ -127,8 +133,10 @@ def analisar_sinais_oferta(oferta: Oferta) -> AnaliseOferta:
             f"R$ {formatar_reais(historico.mediana_30d)} (queda de {historico.queda_percentual}%)."
         )
 
+    if atual.preco_minimo_shopee:
+        return AnaliseOferta(atual, historico, (), "Preço mínimo do anúncio na Shopee. Confira a opção e o estoque.")
     if (
-        anterior is not None
+        anterior is not None and not anterior.preco_minimo_shopee
         and anterior.categoria == atual.categoria
         and anterior.posicao is not None
         and atual.posicao is not None
@@ -192,6 +200,8 @@ def _resolver_preco_cortado_e_pct(
     tem_cupom: bool,
 ) -> tuple[Decimal | None, int | None]:
     preco_cortado: Decimal | None = None
+    if atual.preco_minimo_shopee:
+        return None, None
     preco_orig_obs = getattr(atual, "preco_original", None)
     if (
         sinais.historico.queda_comprovada
@@ -221,13 +231,46 @@ def _linha_cupom_conversao(cupom_calc: CalculoCupom | None, *, eh_whatsapp: bool
     return f"🎟️ Cupom: {texto_resgate}{sufixo}"
 
 
+AVISO_ANTERIOR = "Publicidade · Link de afiliado. Posso receber comissão pela compra."
+
+
 def aviso_publicitario(plataforma):
     if plataforma == Plataforma.AMAZON:
         return "Publicidade · Como associado da Amazon, eu ganho com compras qualificadas."
-    return "Publicidade · Link de afiliado. Posso receber comissão pela compra."
+    return ""
 
 
-def montar_mensagem_oferta(
+def prefixo_mensagem(plataforma):
+    aviso = aviso_publicitario(plataforma)
+    return aviso + "\n\n" if aviso else ""
+
+
+def _gancho_vitrine(gancho):
+    frase = EMOJIS_GANCHO.sub("", gancho).strip()
+    if not frase:
+        return ""
+    emojis = "".join(EMOJIS_GANCHO.findall(gancho))
+    return f"*{frase.upper()}* {emojis}".rstrip()
+
+
+def montar_mensagem_oferta(oferta, link_afiliado=None, *, canal=None, **opcoes):
+    texto = _montar_mensagem(oferta, link_afiliado, canal=canal, **opcoes)
+    modo = getattr(canal, "emojis_editoriais", "padrao")
+    if modo == "padrao" or oferta.plataforma == Plataforma.AMAZON:
+        return texto
+    linhas = []
+    gancho = EMOJIS_GANCHO.sub("", opcoes.get("gancho_criativo") or "").strip().casefold()
+    for linha in texto.split("\n"):
+        prefixo, protocolo, destino = linha.partition("https://")
+        limpa = (EMOJIS_GANCHO.sub("", prefixo) + protocolo + destino).strip()
+        if modo == "discreto" and gancho and limpa.strip("*").casefold() == gancho:
+            emoji = EMOJIS_GANCHO.search(linha)
+            limpa = limpa + " " + (emoji[0] if emoji else "✨")
+        linhas.append(limpa)
+    return "\n".join(linhas)
+
+
+def _montar_mensagem(
     oferta: Oferta,
     link_afiliado: LinkAfiliado | None = None,
     *,
@@ -248,7 +291,12 @@ def montar_mensagem_oferta(
     if cupom_calc is None:
         cupom_calc = resolver_cupom_oferta(oferta, observacao_atual=atual, agora=agora)
 
-    aviso = aviso_publicitario(oferta.plataforma) + "\n\n"
+    aviso = prefixo_mensagem(oferta.plataforma)
+    vitrine_wa = (getattr(canal, "tipo", "") == TipoCanal.WHATSAPP
+                  and canal.estilo_mensagem == EstiloMensagemCanal.VITRINE_DESCONTO)
+    rotulo_preco = "A partir de" if atual.preco_minimo_shopee else "Por"
+    if atual.preco_minimo_shopee and not vitrine_wa:
+        aviso += "Confira a opção, o conteúdo e o estoque no anúncio. A foto pode mostrar outra opção.\n\n"
     variante = oferta.variante.strip()
     sufixo_variante = f" ({variante})" if variante and variante.lower() != "padrao" else ""
     destino_loja = (
@@ -269,25 +317,13 @@ def montar_mensagem_oferta(
         estilo in {EstiloMensagemCanal.DIRETO_RAPIDO, EstiloMensagemCanal.VITRINE_DESCONTO}
         and canal is not None
     ):
-        usar_ia = bool(getattr(canal, "usar_gancho_ia", False))
-        limpar_tit = bool(getattr(canal, "limpar_titulo_ia", True))
-
         gancho = (gancho_criativo or "").strip()
         tit_base = (titulo_exibicao or "").strip()
-        if not gancho or not tit_base:
-            copy_conv = gerar_copy_conversao_oferta(
-                titulo=atual.titulo,
-                categoria=atual.categoria,
-                anuncio_id=oferta.anuncio_id,
-                usar_ia=usar_ia,
-                limpar_titulo=limpar_tit,
-            )
-            if not gancho:
-                gancho = copy_conv.gancho
-            if not tit_base:
-                tit_base = copy_conv.titulo_limpo
+        if gancho_criativo is None:
+            from .editorial import gerar_abertura
+            gancho, tit_base = gerar_abertura(oferta, atual, canal, permitir_ia=False)
         if not tit_base:
-            tit_base = limpar_titulo_seo_deterministico(atual.titulo) if limpar_tit else atual.titulo
+            tit_base = limpar_titulo_seo_deterministico(atual.titulo) if canal.limpar_titulo_ia else atual.titulo
 
         titulo_final = f"{tit_base}{sufixo_variante}"
         tem_cupom = bool(cupom_calc is not None and cupom_calc.aplicavel)
@@ -298,10 +334,13 @@ def montar_mensagem_oferta(
             preco_final=preco_final,
             tem_cupom=tem_cupom,
         )
-        gancho = formatar_gancho_publicacao(
-            gancho, identidade=identidade_gancho, desconto_pct=pct_off, negrito=eh_whatsapp,
-        )
         linha_cupom = _linha_cupom_conversao(cupom_calc, eh_whatsapp=eh_whatsapp)
+        if vitrine_wa:
+            gancho = _gancho_vitrine(gancho)
+        else:
+            gancho = formatar_gancho_publicacao(
+                gancho, identidade=identidade_gancho, desconto_pct=pct_off, negrito=eh_whatsapp,
+            )
 
         if estilo == EstiloMensagemCanal.DIRETO_RAPIDO:
             sufixo_pct = f" (-{pct_off}%)" if pct_off else ""
@@ -318,9 +357,9 @@ def montar_mensagem_oferta(
                     )
             else:
                 linha_preco = (
-                    f"💵 *Por R$ {formatar_reais(preco_final)}*"
+                    f"💵 *{rotulo_preco} R$ {formatar_reais(preco_final)}*"
                     if eh_whatsapp
-                    else f"💵 Por R$ {formatar_reais(preco_final)}"
+                    else f"💵 {rotulo_preco} R$ {formatar_reais(preco_final)}"
                 )
 
             bloco_preco = f"{linha_preco}\n{linha_cupom}" if linha_cupom else linha_preco
@@ -331,7 +370,7 @@ def montar_mensagem_oferta(
             )
             return aviso + "\n\n".join(
                 [
-                    gancho,
+                    *([gancho] if gancho else []),
                     titulo_final,
                     bloco_preco,
                     f"👉 {url_saida}",
@@ -339,30 +378,30 @@ def montar_mensagem_oferta(
                 ]
             )
 
-        # Estilo VITRINE_DESCONTO (Referência 2)
+        # Estilo VITRINE_DESCONTO
         linhas_preco_vitrine: list[str] = []
         if preco_cortado is not None:
-            if pct_off:
-                linhas_preco_vitrine.append(
-                    f"😱🔻 *{pct_off}% DE DESCONTO*"
-                    if eh_whatsapp
-                    else f"😱🔻 {pct_off}% DE DESCONTO"
-                )
+            if pct_off and not eh_whatsapp:
+                linhas_preco_vitrine.append(f"😱🔻 {pct_off}% DE DESCONTO")
             linhas_preco_vitrine.append(
                 f"De: ~R$ {formatar_reais(preco_cortado)}~"
                 if eh_whatsapp
                 else f"De: R$ {formatar_reais(preco_cortado)}"
             )
+        rotulo_vitrine = rotulo_preco if atual.preco_minimo_shopee else "Por:"
         linhas_preco_vitrine.append(
-            f"💥 *Por: R$ {formatar_reais(preco_final)}*"
+            f"💥 *{rotulo_vitrine} R$ {formatar_reais(preco_final)}*"
             if eh_whatsapp
-            else f"💥 Por: R$ {formatar_reais(preco_final)}"
+            else f"💥 {rotulo_vitrine} R$ {formatar_reais(preco_final)}"
         )
         if linha_cupom:
             linhas_preco_vitrine.append(linha_cupom)
 
+        if eh_whatsapp and atual.preco_minimo_shopee:
+            linhas_preco_vitrine.append("Confira a opção no anúncio. A foto pode mostrar outra opção.")
+
         cta_vitrine = (
-            f"🛒 *Compre aqui:*\n{url_saida}"
+            f"🛒 *Compre aqui:* {url_saida}"
             if eh_whatsapp
             else f"🛒 Compre aqui:\n{url_saida}"
         )
@@ -373,7 +412,7 @@ def montar_mensagem_oferta(
         )
         return aviso + "\n\n".join(
             [
-                gancho,
+                *([gancho] if gancho else []),
                 f"🛍️ {titulo_final}",
                 "\n".join(linhas_preco_vitrine),
                 cta_vitrine,
@@ -383,13 +422,9 @@ def montar_mensagem_oferta(
     if estilo == EstiloMensagemCanal.DESTAQUE and canal is not None:
         blocos = canal.blocos_layout_efetivos()
         gancho = (gancho_criativo or "").strip()
-        if not gancho and "gancho" in blocos:
-            gancho = gerar_gancho_oferta(
-                titulo=atual.titulo,
-                categoria=atual.categoria,
-                anuncio_id=oferta.anuncio_id,
-                usar_ia=bool(getattr(canal, "usar_gancho_ia", False)),
-            )
+        if gancho_criativo is None and "gancho" in blocos:
+            from .editorial import gerar_abertura
+            gancho, titulo_exibicao = gerar_abertura(oferta, atual, canal, permitir_ia=False)
 
         tem_cupom = bool(cupom_calc is not None and cupom_calc.aplicavel)
         preco_final = cupom_calc.preco_final if tem_cupom else atual.preco
@@ -400,7 +435,7 @@ def montar_mensagem_oferta(
             and sinais.historico.mediana_30d > preco_final
         ):
             preco_cortado = sinais.historico.mediana_30d
-        elif tem_cupom and atual.preco > preco_final:
+        elif tem_cupom and not atual.preco_minimo_shopee and atual.preco > preco_final:
             preco_cortado = atual.preco
         gancho = formatar_gancho_publicacao(
             gancho, identidade=identidade_gancho,
@@ -410,11 +445,11 @@ def montar_mensagem_oferta(
         mapa_blocos: dict[str, str] = {
             "categoria": atual.categoria,
             "gancho": gancho,
-            "titulo": f"{atual.titulo}{sufixo_variante}",
+            "titulo": f"{titulo_exibicao or atual.titulo}{sufixo_variante}",
             "preco": (
                 f"De R$ {formatar_reais(preco_cortado)}\nPor R$ {formatar_reais(preco_final)}"
                 if preco_cortado is not None
-                else f"Por R$ {formatar_reais(preco_final)}"
+                else f"{rotulo_preco} R$ {formatar_reais(preco_final)}"
             ),
             "cupom": cupom_calc.instrucao_mensagem if tem_cupom else "",
             "sinais": " ".join(sinais.frases_verificaveis) if sinais.frases_verificaveis else "",
@@ -444,7 +479,11 @@ def montar_mensagem_oferta(
             paragrafos.append("\n".join(agrupados_topo))
         return aviso + "\n\n".join(paragrafos)
 
-    if cupom_calc is not None and cupom_calc.aplicavel:
+    if atual.preco_minimo_shopee:
+        linhas = [atual.categoria, f"{atual.titulo}{sufixo_variante} — A partir de R$ {formatar_reais(cupom_calc.preco_final if cupom_calc and cupom_calc.aplicavel else atual.preco)}."]
+        if cupom_calc and cupom_calc.aplicavel:
+            linhas.append(cupom_calc.instrucao_mensagem)
+    elif cupom_calc is not None and cupom_calc.aplicavel:
         preco_base_cortado = (
             sinais.historico.mediana_30d
             if (
@@ -494,10 +533,123 @@ def obter_horas_validade_observacao() -> int:
     return max(1, obter_minutos_validade_observacao() // 60)
 
 
-def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> DiagnosticoPublicacao:
+def avaliar_repeticao(canal, anterior, mesma_oferta, preco_final):
+    """Devolve o bloqueio ou a justificativa para a exceção de preço."""
+    horas = canal.quarentena_horas
+    preco = anterior.preco_efetivo
+    rotulo = "Oferta já publicada" if mesma_oferta else "Anúncio já publicado"
+    base = f"{rotulo} neste canal há menos de {horas}h (R$ {formatar_reais(preco)})"
+    if not canal.permitir_republicacao_queda:
+        return f"{base}. Repetição antecipada desativada no canal.", ""
+    if not mesma_oferta:
+        return f"{base}. Outra variante não comprova queda de preço.", ""
+    if preco_final > preco * FATOR_QUEDA_REPUBLICACAO:
+        return f"{base} sem nova queda mínima de 10%.", ""
+    queda = ((preco - preco_final) * 100 / preco).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    return "", (
+        f"Nova queda de {queda}% em relação à publicação anterior de "
+        f"R$ {formatar_reais(preco)} dentro da janela de {horas}h."
+    )
+
+
+def ultimas_observacoes(ofertas):
+    ultima = Observacao.objects.filter(oferta_id=OuterRef("oferta_id")).order_by("-observado_em", "-pk")
+    return {
+        obs.oferta_id: obs for obs in Observacao.objects.filter(
+            oferta_id__in=ofertas, pk=Subquery(ultima.values("pk")[:1]),
+        )
+    }
+
+
+class LeituraFila:
+    """Dados transitórios para uma seleção ou projeção. Nunca usados na reserva."""
+
+    def __init__(self, publicacoes, instante, *, selecao=False):
+        canais = {p.canal_id: p.canal for p in publicacoes}
+        ofertas = {p.oferta_id: p.oferta for p in publicacoes}
+        self.observacoes = ultimas_observacoes(ofertas)
+        self.links = {
+            (link.canal_id, link.oferta_id): link for link in LinkAfiliado.objects.filter(
+                canal_id__in=canais, oferta_id__in=ofertas, ativo=True,
+            ).select_related("conta")
+        }
+        self.cupons = list(Cupom.objects.filter(ativo=True, somente_primeira_compra=False))
+        self.anteriores = {}
+        self.abertas = {}
+        self.descartadas = set()
+        self.incertas = set()
+        if not canais:
+            return
+        limite = instante - timedelta(hours=max(c.quarentena_horas for c in canais.values()))
+        filtro = Q(estado__in=[EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA],
+                   publicada_em__gt=limite, publicada_em__lte=instante) | Q(estado=EstadoPublicacao.ENVIO_INCERTO)
+        if selecao:
+            final = Publicacao.objects.filter(canal_id=OuterRef("canal_id"), oferta_id=OuterRef("oferta_id"))
+            filtro |= Q(estado__in=ESTADOS_PUBLICACAO_ABERTA) | Q(
+                estado=EstadoPublicacao.DESCARTADA, pk=Subquery(final.values("pk")[:1]),
+            )
+        anteriores = Publicacao.objects.filter(
+            filtro, canal_id__in=canais, oferta__anuncio_id__in={o.anuncio_id for o in ofertas.values()},
+        ).select_related("oferta").only(
+            "canal_id", "oferta_id", "oferta__plataforma", "oferta__anuncio_id", "estado",
+            "publicada_em", "preco_final", "preco_referencia", "busca_origem_id",
+        ).order_by("-publicada_em", "-pk")
+        for pub in anteriores:
+            canal = canais[pub.canal_id]
+            chave = self.chave(canal, pub.oferta)
+            if pub.estado == EstadoPublicacao.DESCARTADA:
+                self.descartadas.add((canal.pk, pub.oferta_id))
+            elif pub.estado in ESTADOS_PUBLICACAO_ABERTA:
+                self.abertas[chave] = pub
+                if pub.estado == EstadoPublicacao.ENVIO_INCERTO:
+                    self.incertas.add(chave)
+            elif pub.publicada_em > instante - timedelta(hours=canal.quarentena_horas):
+                self.anteriores.setdefault(chave, pub)
+
+    def conferir_buscas(self, publicacoes, instante):
+        self.aceitas = set()
+        self.destinos = {}
+        grupos = defaultdict(list)
+        for pub in publicacoes:
+            busca = pub.busca_origem
+            if busca and not busca.excluida_em:
+                grupos[busca, busca.preserva_descoberta(pub)].append(pub)
+                if busca.canal_destino_id != pub.canal_id and busca.pk not in self.destinos:
+                    self.destinos[busca.pk] = set(busca.canais_extras.values_list("pk", flat=True))
+        for (busca, descoberta), itens in grupos.items():
+            qs = busca.filtrar_catalogo(instante, descoberta_valida=descoberta)
+            ids = set(qs.filter(pk__in=[p.oferta_id for p in itens]).values_list("pk", flat=True))
+            self.aceitas.update(p.pk for p in itens if p.oferta_id in ids)
+
+    def atende_busca(self, pub, preco_final):
+        busca = pub.busca_origem
+        return pub.pk in self.aceitas and (
+            busca.preco_maximo is None or not busca.considerar_cupom_no_preco_maximo
+            or preco_final <= busca.preco_maximo
+        )
+
+    @staticmethod
+    def chave(canal, oferta):
+        if canal.escopo_quarentena == "anuncio":
+            return canal.pk, oferta.plataforma, oferta.anuncio_id
+        return canal.pk, oferta.pk
+
+
+def diagnosticar_lote(publicacoes, instante):
+    if not publicacoes:
+        return {}
+    leitura = LeituraFila(publicacoes, instante)
+    leitura.conferir_buscas(publicacoes, instante)
+    return {p.pk: diagnosticar_publicacao(p, agora=instante, leitura=leitura) for p in publicacoes}
+
+
+def diagnosticar_publicacao(
+    publicacao: Publicacao, *, agora=None, leitura=None, candidata=False, pode_emitir_link=False,
+) -> DiagnosticoPublicacao:
     instante = agora or timezone.now()
     oferta = publicacao.oferta
     canal = publicacao.canal
+    revisao_assistida = candidata and not publicacao.busca_origem.auto_aprovar
     bloqueios: list[str] = []
     deve_voltar = False
     motivo_retorno = ""
@@ -512,6 +664,8 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
 
     if not canal.ativo:
         bloqueios.append("O canal de destino está inativo.")
+    if canal.requer_confirmacao_whatsapp:
+        bloqueios.append("A conexão do WhatsApp mudou. Confirme o grupo no Hub antes de enviar.")
     if not canal.aceita_plataforma(oferta.plataforma):
         bloqueios.append("O canal de destino não está habilitado para a plataforma desta oferta.")
     busca_excluida = bool(publicacao.busca_origem_id and publicacao.busca_origem.excluida_em)
@@ -520,10 +674,16 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
 
     elif publicacao.busca_origem_id:
         busca = publicacao.busca_origem
+        motivo = incompatibilidade_busca(busca.termo or busca.categoria, oferta.titulo)
+        if motivo and not publicacao.busca_apenas_referencia:
+            bloqueios.append(motivo)
         if not publicacao.busca_apenas_referencia and not busca.abastecer_fila:
             bloqueios.append("A busca automática de origem está pausada.")
-        if busca.canal_destino_id != publicacao.canal_id and not busca.canais_extras.filter(pk=canal.pk).exists():
-            bloqueios.append("O grupo foi removido dos destinos desta busca.")
+        if not candidata and busca.canal_destino_id != publicacao.canal_id:
+            vinculado = (canal.pk in leitura.destinos[busca.pk] if leitura else
+                         busca.canais_extras.filter(pk=canal.pk).exists())
+            if not vinculado:
+                bloqueios.append("O grupo foi removido dos destinos desta busca.")
     if publicacao.destino_aprovado and publicacao.destino_aprovado != publicacao.destino_atual:
         bloqueios.append("O endereço do grupo mudou. Revise o destino antes de aprovar novamente.")
 
@@ -535,15 +695,23 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
     )
     limite_validade = instante - timedelta(minutes=minutos_validade)
 
-    ultima = oferta.observacoes.order_by("-observado_em").first()
+    ultima = (leitura.observacoes.get(oferta.pk) if leitura else oferta.observacoes.order_by("-observado_em").first())
     calculo_cupom: CalculoCupom | None = None
     cupom_alterado = False
+    restricao = ""
     if ultima is None:
         bloqueios.append("A oferta não possui observações registradas.")
     else:
         if publicacao.produto_revisado and publicacao.produto_revisado != publicacao.dados_produto(ultima):
             bloqueios.append("Os dados do produto mudaram. Confira a variante e gere uma nova prévia.")
-        calculo_cupom = calcular_cupom_publicacao(publicacao, ultima, instante)
+        calculo_cupom = calcular_cupom_publicacao(
+            publicacao, ultima, instante, candidatos=leitura.cupons if leitura else None,
+        )
+        restricao = restricao_grupo(
+            canal, oferta.plataforma, ultima.titulo, calculo_cupom.preco_final, ultima.taxa_comissao,
+        )
+        if restricao:
+            bloqueios.append(restricao)
         if publicacao.modo_cupom == "especifico" and not calculo_cupom.aplicavel:
             bloqueios.append(calculo_cupom.motivo_inelegibilidade or "Cupom selecionado indisponível.")
         novo_cupom_id = calculo_cupom.cupom.pk if calculo_cupom.aplicavel and calculo_cupom.cupom else None
@@ -558,9 +726,11 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
 
         if ultima.observado_em > instante:
             bloqueios.append("A última observação possui data futura. Confira a data e o fuso na fonte.")
-        if not ultima.disponivel:
+        if ultima.oferta_ate and ultima.oferta_ate <= instante:
+            bloqueios.append("A oferta expirou na Shopee.")
+        if not ultima.disponivel or ultima.estoque_confirmado is False:
             bloqueios.append("A variante está indisponível na última observação.")
-        if ultima.elegivel is not True:
+        if ultima.elegivel is not True and not (revisao_assistida and ultima.elegivel is None):
             bloqueios.append(
                 "Confirme a elegibilidade para comissão na última observação antes de aprovar ou publicar."
             )
@@ -581,10 +751,14 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
             )
         elif (
             publicacao.busca_origem_id
+            and not candidata  # A seleção já veio de busca.resultados() neste lote.
             and not busca_excluida
-            and not publicacao.busca_origem.resultados(
-                agora=instante, revalidar=publicacao, preco_final=calculo_cupom.preco_final,
-            ).exists()
+            and not (
+                leitura.atende_busca(publicacao, calculo_cupom.preco_final) if leitura else
+                publicacao.busca_origem.resultados(
+                    agora=instante, revalidar=publicacao, preco_final=calculo_cupom.preco_final,
+                ).exists()
+            )
         ):
             deve_voltar = True
             if publicacao.cupom_id and not calculo_cupom.aplicavel and publicacao.busca_origem.preco_maximo:
@@ -610,13 +784,14 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
             else:
                 bloqueios.append(f"{aviso_idade} Registre uma nova observação antes de aprovar ou publicar.")
 
-    link_ativo = (
+    link_ativo = leitura.links.get((canal.pk, oferta.pk)) if leitura else (
         oferta.links_afiliado.select_related("conta")
         .filter(canal=canal, ativo=True)
         .first()
     )
     if link_ativo is None:
-        bloqueios.append("Não há link oficial de afiliado ativo para esta oferta neste canal.")
+        if not (revisao_assistida or (candidata and pode_emitir_link)):
+            bloqueios.append("Não há link oficial de afiliado ativo para esta oferta neste canal.")
     elif not link_ativo.conta.ativa:
         bloqueios.append("A conta de afiliado associada ao link está inativa.")
     elif publicacao.link_afiliado_id and publicacao.link_afiliado_id != link_ativo.pk:
@@ -634,62 +809,29 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
             if escopo_anuncio
             else {"oferta": oferta}
         )
-        if escopo_anuncio:
-            incerta_mesmo_anuncio = (
-                Publicacao.objects.exclude(pk=publicacao.pk)
-                .filter(
-                    **filtro_escopo,
-                    canal=canal,
-                    estado=EstadoPublicacao.ENVIO_INCERTO,
-                )
-                .exists()
-            )
-            if incerta_mesmo_anuncio:
-                bloqueios.append(
-                    "Outra variante deste anúncio está com envio incerto pendente de conferência neste canal."
-                )
-
-        anterior_recente = (
-            Publicacao.objects.exclude(pk=publicacao.pk)
-            .filter(
-                **filtro_escopo,
-                canal=canal,
+        if leitura:
+            chave = leitura.chave(canal, oferta)
+            incerta_mesmo_anuncio = escopo_anuncio and chave in leitura.incertas
+            anterior_recente = leitura.anteriores.get(chave)
+        else:
+            anteriores = Publicacao.objects.exclude(pk=publicacao.pk).filter(**filtro_escopo, canal=canal)
+            incerta_mesmo_anuncio = escopo_anuncio and anteriores.filter(
+                estado=EstadoPublicacao.ENVIO_INCERTO,
+            ).exists()
+            anterior_recente = anteriores.filter(
                 estado__in=[EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA],
-                publicada_em__isnull=False,
-                publicada_em__gte=limite_quarentena,
+                publicada_em__lte=instante, publicada_em__gt=limite_quarentena,
+            ).order_by("-publicada_em", "-pk").first()
+        if incerta_mesmo_anuncio:
+            bloqueios.append(
+                "Outra variante deste anúncio está com envio incerto pendente de conferência neste canal."
             )
-            .order_by("-publicada_em")
-            .first()
-        )
         if anterior_recente is not None:
-            permitir_queda = bool(getattr(canal, "permitir_republicacao_queda", True))
-            preco_anterior_efetivo = anterior_recente.preco_efetivo
-            preco_atual_efetivo = calculo_cupom.preco_final if calculo_cupom is not None else ultima.preco
-            teto_queda = (preco_anterior_efetivo * FATOR_QUEDA_REPUBLICACAO).quantize(
-                Decimal("0.01"), rounding=ROUND_HALF_UP
+            impedimento, motivo_republicacao = avaliar_repeticao(
+                canal, anterior_recente, anterior_recente.oferta_id == oferta.pk, calculo_cupom.preco_final,
             )
-            rotulo_alvo = "Anúncio já publicado" if escopo_anuncio and anterior_recente.oferta_id != oferta.pk else "Oferta já publicada"
-            if permitir_queda and preco_atual_efetivo <= teto_queda:
-                queda_pct = int(
-                    (
-                        ((preco_anterior_efetivo - preco_atual_efetivo) / preco_anterior_efetivo)
-                        * Decimal("100")
-                    ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
-                )
-                motivo_republicacao = (
-                    f"Nova queda de {queda_pct}% em relação à publicação anterior de "
-                    f"R$ {formatar_reais(preco_anterior_efetivo)} dentro da janela de {horas_quarentena}h."
-                )
-            elif not permitir_queda:
-                bloqueios.append(
-                    f"{rotulo_alvo} neste canal há menos de {horas_quarentena}h "
-                    f"(R$ {formatar_reais(preco_anterior_efetivo)}); repetição antecipada desativada no canal."
-                )
-            else:
-                bloqueios.append(
-                    f"{rotulo_alvo} neste canal há menos de {horas_quarentena}h "
-                    f"(R$ {formatar_reais(preco_anterior_efetivo)}) sem nova queda mínima de 10%."
-                )
+            if impedimento:
+                bloqueios.append(impedimento)
 
     return DiagnosticoPublicacao(
         ultima_observacao=ultima,
@@ -700,4 +842,5 @@ def diagnosticar_publicacao(publicacao: Publicacao, *, agora=None) -> Diagnostic
         deve_voltar_revisao=deve_voltar,
         motivo_retorno_revisao=motivo_retorno,
         motivo_republicacao=motivo_republicacao,
+        restricao_grupo=restricao,
     )

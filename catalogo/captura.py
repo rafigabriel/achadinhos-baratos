@@ -14,6 +14,8 @@ from django.utils.timezone import is_aware, make_aware
 
 from .coleta import emitir_link_shopee_para_canal, garantir_conta_shopee_ativa
 from .conectores.shopee import ErroShopee
+from .cupons import selecionar_melhor_cupom
+from .preferencias import restricao_grupo
 from .models import (
     ESTADOS_PUBLICACAO_ABERTA,
     CanalDestino,
@@ -479,6 +481,7 @@ def capturar_oferta_1clique(
     origem_link: str = OrigemLink.EXTENSAO_CHROME,
     agora=None,
     transporte_shopee=None,
+    observacao_shopee=None,
 ) -> ResultadoCaptura:
     """Registra observação, cupom opcional, link por canal e enfileira/aprova em 1 chamada."""
     if not isinstance(dados, dict):
@@ -562,31 +565,19 @@ def capturar_oferta_1clique(
             d_int = int(dados["desconto_loja_percentual"])
             if 1 <= d_int <= 95:
                 desconto_loja_pct = d_int
-                if preco_original is None and d_int <= 90:
-                    preco_original = (
-                        (preco * Decimal("100")) / Decimal(100 - d_int)
-                    ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         except (TypeError, ValueError):
             pass
 
-    observacao, obs_nova = registrar_observacao(
-        plataforma=plataforma,
-        anuncio_id=ident["anuncio_id"],
-        vendedor_id=ident["vendedor_id"],
-        variante=ident["variante"],
-        titulo=titulo,
-        categoria=categoria,
-        url=ident["url"],
-        imagem_url=imagem_url,
-        observado_em=instante,
-        preco=preco,
-        preco_original=preco_original,
-        desconto_loja_percentual=desconto_loja_pct,
-        disponivel=True,
-        elegivel=True,
-        taxa_comissao=taxa_comissao,
-        vendas=vendas,
-    )
+    if observacao_shopee:
+        observacao, obs_nova = registrar_observacao(**observacao_shopee)
+    else:
+        observacao, obs_nova = registrar_observacao(
+            plataforma=plataforma, anuncio_id=ident["anuncio_id"], vendedor_id=ident["vendedor_id"],
+            variante=ident["variante"], titulo=titulo, categoria=categoria, url=ident["url"],
+            imagem_url=imagem_url, observado_em=instante, preco=preco, preco_original=preco_original,
+            desconto_loja_percentual=desconto_loja_pct, disponivel=True, elegivel=True,
+            taxa_comissao=taxa_comissao, vendas=vendas,
+        )
     oferta = observacao.oferta
 
     cupom_salvo: Cupom | None = None
@@ -599,6 +590,20 @@ def capturar_oferta_1clique(
             categoria=categoria,
             agora=instante,
         )
+
+    if any(c.termos_excluidos or c.preco_minimo_grupo or c.preco_maximo_grupo or c.ganho_minimo_shopee for c in canais):
+        atual = oferta.observacoes.first()
+        calculo = selecionar_melhor_cupom(oferta, preco_bruto=atual.preco, categoria_atual=atual.categoria, agora=instante)
+        permitidos = []
+        for canal in canais:
+            motivo = restricao_grupo(canal, plataforma, atual.titulo, calculo.preco_final, atual.taxa_comissao)
+            if motivo:
+                avisos.append(f"[{canal.nome}] {motivo}")
+            else:
+                permitidos.append(canal)
+        if not permitidos:
+            raise ValidationError(avisos)
+        canais = permitidos
 
     conta_af = garantir_conta_afiliado_padrao(plataforma, conta_id=conta_id)
     itens_pub: list[ItemPublicacaoCapturada] = []

@@ -1,0 +1,9 @@
+<nav class="hub-actions" aria-label="Paginação" style="margin:12px 0;">
+  {% if pagina.has_previous %}
+    <a class="btn btn-sm" href="{% querystring pagina=pagina.previous_page_number ciclo=None %}">Anterior</a>
+  {% endif %}
+  <span class="hub-help">{{ pagina.start_index }}–{{ pagina.end_index }} de {{ pagina.paginator.count }} · Página {{ pagina.number }} de {{ pagina.paginator.num_pages }}</span>
+  {% if pagina.has_next %}
+    <a class="btn btn-sm" href="{% querystring pagina=pagina.next_page_number ciclo=None %}">Próxima</a>
+  {% endif %}
+</nav>

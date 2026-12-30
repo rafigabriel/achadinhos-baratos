@@ -1,32 +1,38 @@
 """Views e endpoints JSON do Achadinhos Hub — Central Web do Afiliado (Garimpo, Copy IA, WhatsApp e Métricas)."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from functools import wraps
 import json
 import os
 from secrets import token_hex
-from urllib.request import urlopen
 
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core import signing
+from django.core.paginator import Paginator
 from django.core.exceptions import PermissionDenied
 from django.core.exceptions import ValidationError
 from django.db import transaction
-from django.db.models import Avg, Count, Q
+from django.db.models import Avg, Count, Max, Q, Sum
 from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.utils import timezone
+from django.views.decorators.cache import never_cache
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from .apresentacao import (
     gemini_api_configurada,
     limpar_titulo_seo_deterministico,
 )
-from .automacao_hub import ativar_automacao_hub, pausar_automacao_hub, servico_recente
+from .editorial import TextoEditorial, perfil, modelo_do_grupo
+from .entregas import enviar_teste
+from .automacao_hub import (
+    ativar_automacao_hub, executar_ciclo_painel, pausar_automacao_hub, processar_solicitacao_busca,
+)
+from .servico_motor import motor_externo, servico_recente
 from .captura import (
     capturar_oferta_1clique,
     extrair_identidade_url_oferta,
@@ -39,13 +45,20 @@ from .conectores.mercado_livre import (
     ErroColeta,
     consultar_radar_top20_ml,
 )
+from .conciliacao import sincronizar_conversoes_shopee
 from .conectores.shopee import ErroShopee, buscar_ofertas_shopee
-from .curadoria import diagnosticar_publicacao, formatar_reais
-from .forms_hub import BuscaHubForm, GrupoHubForm
+from .curadoria import diagnosticar_lote, diagnosticar_publicacao, formatar_reais, ultimas_observacoes
+from .operacao import proxima_coleta
+from .coleta import filtrar_precos_shopee
+from .pontuacao import classificar_publicacoes, classificar_shopee
+from .preferencias import prever_grupos_shopee
+from .forms_hub import BuscaHubForm, FiltrosShopeeForm, GrupoHubForm
 from .models import (
     BuscaSalva,
     CanalDestino,
+    ConsumoIA,
     ConfiguracaoMotor,
+    ConversaoShopee,
     Cupom,
     EscopoCupom,
     EstadoPublicacao,
@@ -53,20 +66,20 @@ from .models import (
     ExecucaoColeta,
     ExecucaoMotor,
     LinkAfiliado,
+    ModoEntregaPublicacao,
     Observacao,
     Oferta,
     OrdenacaoColetaShopee,
     OrigemLink,
     Plataforma,
     Publicacao,
+    StatusConversaoShopee,
     TipoCanal,
     TipoDescontoCupom,
 )
 from .motor import (
-    coletar_fontes_automaticas_do_motor,
     contar_envios_dia_canal,
     enviar_publicacao_planejada,
-    executar_ciclo_motor,
     obter_fuso_canal,
     planejar_fila_motor,
 )
@@ -80,17 +93,18 @@ from .servicos import (
     excluir_busca_automatica,
     excluir_grupo,
     liberar_reenvio_apos_incerteza,
+    indicar_duvida_manual,
     publicar_manualmente,
     registrar_link_afiliado,
 )
 from .telegram import (
-    ErroTelegram, enviar_mensagem_telegram, identificar_bot_telegram, localizar_grupo_telegram,
+    ErroTelegram, identificar_bot_telegram, localizar_grupo_telegram,
     obter_token_telegram, verificar_destino_telegram,
 )
 from .whatsapp import (
     ErroWhatsApp,
     desconectar_whatsapp,
-    enviar_mensagem_whatsapp,
+    identidade_provedor,
     iniciar_conexao_whatsapp,
     listar_grupos_whatsapp,
     obter_status_whatsapp,
@@ -123,10 +137,7 @@ def operador_hub_required(view):
 
 def _status_rapido_whatsapp() -> dict:
     """Consulta rápida (timeout curto) para não atrasar a renderização da barra lateral."""
-    def _abrir_rapido(req, timeout=4):
-        return urlopen(req, timeout=0.6)
-
-    return obter_status_whatsapp(cliente_http=_abrir_rapido)
+    return obter_status_whatsapp(timeout=0.6)
 
 
 def _ml_api_configurada() -> bool:
@@ -139,7 +150,6 @@ def _ml_api_configurada() -> bool:
 def _contexto_base_hub(secao_ativa: str, *, status_wa: dict | None = None) -> dict:
     agora = timezone.now()
     cfg = ConfiguracaoMotor.obter()
-    ultima_exec = ExecucaoMotor.objects.order_by("-iniciada_em", "-pk").first()
     wa_info = status_wa if status_wa is not None else _status_rapido_whatsapp()
 
     inicio_hoje = timezone.localtime(agora).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -156,8 +166,9 @@ def _contexto_base_hub(secao_ativa: str, *, status_wa: dict | None = None) -> di
     return {
         "secao_ativa": secao_ativa,
         "cfg_motor": cfg,
+        "motor_externo": motor_externo(),
         "servico_ativo": servico_recente(cfg, agora),
-        "ultima_exec": ultima_exec,
+        "pode_pausar": not cfg.pausa_global and (servico_recente(cfg, agora) or motor_externo()),
         "contagens_menu": contagens,
         "integracoes": {
             "shopee": shopee_api_configurada(),
@@ -244,8 +255,12 @@ def hub_api_automacao(request: HttpRequest) -> JsonResponse:
     agora = timezone.now()
     return JsonResponse({
         "ok": True, "pausada": cfg.pausa_global,
+        "motor_externo": motor_externo(),
         "servico_ativo": servico_recente(cfg, agora),
-        "iniciando": bool(cfg.servico_id and not cfg.pausa_global and (cfg.servico_visto_em or cfg.atualizado_em) > agora - timedelta(minutes=5)),
+        "falhas_motor": cfg.falhas_motor,
+        "retomar_motor_em": cfg.retomar_motor_em,
+        "iniciando": bool(not motor_externo() and cfg.servico_id and not cfg.servico_visto_em
+                          and not cfg.pausa_global and cfg.atualizado_em > agora - timedelta(minutes=5)),
     })
 
 
@@ -287,6 +302,7 @@ def hub_garimpo(request: HttpRequest) -> HttpResponse:
             "aba": aba,
             "nichos_shopee": NICHOS_RAPIDOS_SHOPEE,
             "ordenacoes_shopee": OrdenacaoColetaShopee.choices,
+            "ordem_padrao": OrdenacaoColetaShopee.PONTUACAO,
             "canais_ativos": canais_ativos,
             "canais_shopee": canais_shopee,
             "canais_ml": canais_ml,
@@ -303,6 +319,32 @@ def hub_garimpo(request: HttpRequest) -> HttpResponse:
         }
     )
     return render(request, "catalogo/hub/garimpo.html", ctx)
+
+
+@operador_hub_required
+@require_GET
+def hub_historico(request: HttpRequest) -> HttpResponse:
+    ctx = _contexto_base_hub("dashboard")
+    modo = request.GET.get("modo")
+    if modo not in ExecucaoMotor.Modo.values:
+        modo = ExecucaoMotor.Modo.EXECUCAO
+    registros = ExecucaoMotor.objects.filter(modo=modo).order_by("-pk")
+    pagina = Paginator(registros.defer("decisoes", "resumo_erro"), 20).get_page(request.GET.get("pagina"))
+    # Expor somente campos de diagnóstico, sem respostas externas, credenciais ou texto das mensagens.
+    for ciclo in pagina:
+        if str(ciclo.pk) == request.GET.get("ciclo"):
+            ciclo.itens = [
+                {"id": d.get("publicacao_id"), "grupo": d.get("canal_nome"),
+                 "acao": d.get("acao", "").replace("_", " "),
+                 "motivo": d.get("codigo_motivo", "").replace("_", " ")}
+                for d in ciclo.decisoes
+            ]
+    ctx.update({
+        "pagina": pagina, "modo": modo,
+        "recusas": CanalDestino.objects.filter(excluido_em__isnull=True, recusas_envio__gt=0),
+        "fontes_com_falha": BuscaSalva.objects.filter(excluida_em__isnull=True, falhas_coleta__gt=0),
+    })
+    return render(request, "catalogo/hub/historico.html", ctx)
 
 
 @operador_hub_required
@@ -339,22 +381,23 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
     if aba == EstadoPublicacao.PUBLICADA:
         qs = qs.order_by("-publicada_em", "-pk")
     else:
-        qs = qs.order_by("-criada_em", "-pk")
+        # Um lote compartilha o instante de criação. Preserve a ordem de entrada nos empates.
+        qs = qs.order_by("-criada_em", "pk")
 
-    publicacoes = list(qs[:40])
+    pagina = Paginator(qs, 40).get_page(request.GET.get("pagina"))
+    publicacoes = list(pagina)
     agora = timezone.now()
     itens_fila = []
+    diagnosticos = {}
+    observacoes = {}
+    if aba in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}:
+        diagnosticos = diagnosticar_lote(publicacoes, agora)
+    else:
+        observacoes = ultimas_observacoes({pub.oferta_id for pub in publicacoes})
+    publicacoes, notas, motivos_grupo = classificar_publicacoes(publicacoes, diagnosticos, agora)
     for pub in publicacoes:
-        diag = (
-            diagnosticar_publicacao(pub, agora=agora)
-            if pub.estado in {EstadoPublicacao.EM_REVISAO, EstadoPublicacao.APROVADA}
-            else None
-        )
-        obs_atual = (
-            diag.ultima_observacao
-            if diag and diag.ultima_observacao is not None
-            else pub.oferta.observacoes.order_by("-observado_em").first()
-        )
+        diag = diagnosticos.get(pub.pk)
+        obs_atual = diag.ultima_observacao if diag else observacoes.get(pub.oferta_id)
         preco_de = None
         if obs_atual and obs_atual.preco_original and obs_atual.preco_original > pub.preco_efetivo:
             preco_de = obs_atual.preco_original
@@ -367,6 +410,8 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
                 "diag": diag,
                 "obs": obs_atual,
                 "preco_de": preco_de,
+                "nota": notas.get(pub.pk),
+                "motivo_grupo": motivos_grupo.get(pub.pk, ""),
                 "versao_estudio": signing.dumps(_versao_estudio(pub), salt=_SALT_PREVIA + ".base", compress=True)
                 if diag is not None else "",
                 "preco_original_obs": str(obs_atual.preco_original) if (obs_atual and obs_atual.preco_original) else "",
@@ -391,6 +436,7 @@ def hub_fila(request: HttpRequest) -> HttpResponse:
             "aba": aba,
             "canal_filtro": canal_filtro,
             "plat_filtro": plat_filtro,
+            "pagina": pagina,
             "itens_fila": itens_fila,
             "contagens_abas": contagens_abas,
             "canais_todos": CanalDestino.objects.filter(
@@ -457,6 +503,7 @@ assinador_exclusao_grupo = signing.Signer(salt="catalogo.hub.exclusao_grupo")
 
 @operador_hub_required
 @require_http_methods(["GET", "POST"])
+@never_cache
 def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpResponse:
     grupos = CanalDestino.objects.filter(tipo__in=[TipoCanal.WHATSAPP, TipoCanal.TELEGRAM])
     visiveis = grupos.filter(excluido_em__isnull=True)
@@ -481,8 +528,8 @@ def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpRespons
     if status_wa.get("connected"):
         try:
             grupos_wa = listar_grupos_whatsapp()
-        except ErroWhatsApp:
-            grupos_wa = []
+        except ErroWhatsApp as exc:
+            status_wa["last_error"] = str(exc)
     form = GrupoHubForm(request.POST if request.method == "POST" else None, instance=canal)
     if request.method == "POST" and form.is_valid():
         grupo = form.save(commit=False)
@@ -496,7 +543,7 @@ def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpRespons
                 encontrado = next((g for g in grupos_wa if g["jid"] == grupo.identificador_externo), None)
                 if encontrado is None:
                     form.add_error("identificador_externo", "Conecte o WhatsApp e escolha um grupo da lista.")
-                elif encontrado.get("pode_publicar") is False:
+                elif encontrado.get("pode_publicar") is not True:
                     form.add_error("identificador_externo", "O número conectado precisa de permissão para publicar nesse grupo.")
             if grupo.tipo == TipoCanal.TELEGRAM:
                 try:
@@ -513,6 +560,7 @@ def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpRespons
                 if grupo.pk:
                     atual = get_object_or_404(visiveis.select_for_update(), pk=grupo.pk)
                     grupo.ativo = atual.ativo
+                    grupo.vinculo_whatsapp = atual.vinculo_whatsapp
                     if not destino_alterado:
                         grupo.pausado = atual.pausado
                 grupo.save()
@@ -522,6 +570,9 @@ def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpRespons
     agora = timezone.now()
     canais = visiveis.order_by("-ativo", "tipo", "nome")
     canais_detalhe = []
+    consumos = {(uso.canal_id, uso.dia): uso for uso in ConsumoIA.objects.filter(
+        dia__range=(agora.date() - timedelta(days=1), agora.date() + timedelta(days=1)),
+    )}
     for c in canais:
         tz = obter_fuso_canal(c)
         enviadas_hoje = contar_envios_dia_canal(c, agora.astimezone(tz).date())
@@ -529,6 +580,8 @@ def hub_canais(request: HttpRequest, canal_id: int | None = None) -> HttpRespons
             {
                 "obj": c,
                 "enviadas_hoje": enviadas_hoje,
+                "uso": consumos.get((c.pk, agora.astimezone(tz).date())),
+                "modelo_ia": modelo_do_grupo(c),
                 "intervalo_min": max(1, round(c.intervalo_minimo_segundos / 60, 1)),
             }
         )
@@ -552,10 +605,13 @@ def hub_automacao(request: HttpRequest, busca_id: int | None = None) -> HttpResp
     ativas = BuscaSalva.objects.filter(excluida_em__isnull=True)
     busca = get_object_or_404(ativas, pk=busca_id) if busca_id else None
     inicial = {}
-    if not busca and request.method == "GET" and request.GET.get("termo"):
-        termo = request.GET["termo"].strip()[:130]
-        inicial = {"nome": f"Shopee · {termo}", "termo": termo}
-        for campo in ("preco_maximo", "comissao_minima_percentual"):
+    if not busca and request.method == "GET" and (request.GET.get("termo") or request.GET.get("categoria_shopee_id")):
+        termo = request.GET.get("termo", "").strip()[:130]
+        rotulo = termo or f"Categoria {request.GET.get('categoria_shopee_id', '')}"
+        inicial = {"nome": f"Shopee · {rotulo}", "termo": termo}
+        for campo in ("categoria_shopee_id", "vendas_minimas", "desconto_minimo_percentual"):
+            inicial[campo] = request.GET.get(campo, "")
+        for campo in ("preco_maximo", "comissao_minima_percentual", "avaliacao_minima"):
             if request.GET.get(campo):
                 try:
                     inicial[campo] = interpretar_decimal_br(request.GET[campo], campo)
@@ -583,6 +639,31 @@ def hub_automacao(request: HttpRequest, busca_id: int | None = None) -> HttpResp
         .order_by("-abastecer_fila", "nome")
     )
 
+    ids = {b.pk: b.identificador_coleta_automatica(b.ultima_coleta_remota_em)
+           for b in buscas if b.ultima_coleta_remota_em and b.coletar_shopee_automaticamente}
+    coletas = ExecucaoColeta.objects.only("ignorados", "recusas_fila").in_bulk(ids.values())
+    agora = timezone.now()
+    for b in buscas:
+        if b.tem_coleta_remota:
+            proxima = proxima_coleta(b)
+            if b.coleta_solicitada_em:
+                b.proximo_passo = "Solicitação na fila do motor."
+            elif not b.abastecer_fila or ctx["cfg_motor"].pausa_global:
+                b.proximo_passo = "Retome a automação ou solicite uma busca agora."
+            elif not any(not c.pausado and not c.requer_confirmacao_whatsapp
+                         and c.aceita_plataforma(b.plataforma or Plataforma.SHOPEE) for c in b.canais_alvo_ativos()):
+                b.proximo_passo = "Ative um grupo compatível com esta loja."
+            elif b.coletar_shopee_automaticamente and not ctx["integracoes"]["shopee"]:
+                b.proximo_passo = "Configure a conexão com a Shopee."
+            elif proxima and proxima > agora:
+                b.proximo_passo = f"Próxima tentativa a partir de {timezone.localtime(proxima):%d/%m, %H:%M}."
+            else:
+                b.proximo_passo = "Próxima tentativa no próximo ciclo do motor."
+        coleta = coletas.get(ids.get(b.pk))
+        b.ignorados = list(coleta.ignorados) if coleta else []
+        if coleta:
+            for motivos in coleta.recusas_fila.values():
+                b.ignorados.extend(motivos)
     ctx.update(
         {
             "buscas": buscas,
@@ -637,8 +718,15 @@ def hub_api_telegram(request: HttpRequest) -> JsonResponse:
 def hub_metricas(request: HttpRequest) -> HttpResponse:
     agora = timezone.now()
     ctx = _contexto_base_hub("metricas")
+    try:
+        periodo_dias = int(request.GET.get("periodo") or 30)
+    except (TypeError, ValueError):
+        periodo_dias = 30
+    if periodo_dias not in {7, 30, 90}:
+        periodo_dias = 30
     sete_dias = agora - timedelta(days=7)
     trinta_dias = agora - timedelta(days=30)
+    inicio_periodo = agora - timedelta(days=periodo_dias)
 
     pubs_enviadas = Publicacao.objects.filter(
         estado__in=[EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA]
@@ -682,8 +770,73 @@ def hub_metricas(request: HttpRequest) -> HttpResponse:
         .get("m")
     )
 
+    # Telemetria de modos efetivos de entrega no WhatsApp nos últimos 30 dias.
+    modos_wa_qs = (
+        pubs_enviadas.filter(canal__tipo=TipoCanal.WHATSAPP, publicada_em__gte=trinta_dias)
+        .values("modo_entrega")
+        .annotate(total=Count("pk"))
+    )
+    contagem_modos_wa = {r["modo_entrega"]: r["total"] for r in modos_wa_qs}
+    modos_entrega_wa = {
+        "cartao": contagem_modos_wa.get(ModoEntregaPublicacao.CARTAO, 0),
+        "foto": contagem_modos_wa.get(ModoEntregaPublicacao.FOTO, 0),
+        "texto": contagem_modos_wa.get(ModoEntregaPublicacao.TEXTO, 0),
+        "manual": contagem_modos_wa.get(ModoEntregaPublicacao.MANUAL, 0),
+        "legado": contagem_modos_wa.get("", 0),
+    }
+
+    # Conciliação Shopee (conversionReport por Sub_id / grupo) no período selecionado.
+    conversoes_qs = ConversaoShopee.objects.filter(
+        Q(comprado_em__gte=inicio_periodo) | Q(comprado_em__isnull=True, sincronizado_em__gte=inicio_periodo)
+    )
+    zero = Decimal("0.00")
+    resumo_conv_raw = conversoes_qs.aggregate(
+        total=Count("pk"),
+        pendentes_qtd=Count("pk", filter=Q(status=StatusConversaoShopee.PENDENTE)),
+        pendentes_valor=Sum("comissao_total", filter=Q(status=StatusConversaoShopee.PENDENTE)),
+        aprovadas_qtd=Count("pk", filter=Q(status=StatusConversaoShopee.APROVADA)),
+        aprovadas_valor=Sum("comissao_total", filter=Q(status=StatusConversaoShopee.APROVADA)),
+        canceladas_qtd=Count("pk", filter=Q(status=StatusConversaoShopee.CANCELADA)),
+        canceladas_valor=Sum("comissao_total", filter=Q(status=StatusConversaoShopee.CANCELADA)),
+        ultima_sync=Max("sincronizado_em"),
+    )
+    ultima_sync_global = ConversaoShopee.objects.aggregate(u=Max("sincronizado_em")).get("u")
+    resumo_conversoes = {
+        "total": resumo_conv_raw["total"] or 0,
+        "pendentes_qtd": resumo_conv_raw["pendentes_qtd"] or 0,
+        "pendentes_valor": resumo_conv_raw["pendentes_valor"] or zero,
+        "aprovadas_qtd": resumo_conv_raw["aprovadas_qtd"] or 0,
+        "aprovadas_valor": resumo_conv_raw["aprovadas_valor"] or zero,
+        "canceladas_qtd": resumo_conv_raw["canceladas_qtd"] or 0,
+        "canceladas_valor": resumo_conv_raw["canceladas_valor"] or zero,
+        "ultima_sync": resumo_conv_raw["ultima_sync"] or ultima_sync_global,
+    }
+    conversoes_por_grupo = []
+    for linha in (
+        conversoes_qs.values("canal_id", "canal__nome")
+        .annotate(
+            pedidos=Count("pk"),
+            pendente=Sum("comissao_total", filter=Q(status=StatusConversaoShopee.PENDENTE)),
+            aprovada=Sum("comissao_total", filter=Q(status=StatusConversaoShopee.APROVADA)),
+            cancelada=Sum("comissao_total", filter=Q(status=StatusConversaoShopee.CANCELADA)),
+        )
+        .order_by("-pedidos", "canal__nome")
+    ):
+        conversoes_por_grupo.append(
+            {
+                "grupo": linha["canal__nome"] or "Sem atribuição",
+                "sem_atribuicao": linha["canal_id"] is None,
+                "pedidos": linha["pedidos"],
+                "pendente": linha["pendente"] or zero,
+                "aprovada": linha["aprovada"] or zero,
+                "cancelada": linha["cancelada"] or zero,
+            }
+        )
+
     ctx.update(
         {
+            "periodo_dias": periodo_dias,
+            "shopee_ok": shopee_api_configurada(),
             "metricas": {
                 "total_7d": total_7d,
                 "total_30d": total_30d,
@@ -695,6 +848,9 @@ def hub_metricas(request: HttpRequest) -> HttpResponse:
                     estado=ExecucaoColeta.Estado.CONCLUIDA
                 ).count(),
             },
+            "modos_entrega_wa": modos_entrega_wa,
+            "resumo_conversoes": resumo_conversoes,
+            "conversoes_por_grupo": conversoes_por_grupo,
             "por_plataforma": por_plataforma,
             "por_canal": por_canal,
             "top_categorias": top_categorias,
@@ -702,6 +858,60 @@ def hub_metricas(request: HttpRequest) -> HttpResponse:
         }
     )
     return render(request, "catalogo/hub/metricas.html", ctx)
+
+
+@operador_hub_required
+@require_POST
+def hub_api_sincronizar_conversoes_shopee(request: HttpRequest) -> HttpResponse:
+    """Sincroniza conversões da Shopee (conversionReport) por Sub_id sob demanda."""
+    quer_json = (
+        request.content_type == "application/json"
+        or request.headers.get("X-Requested-With") == "XMLHttpRequest"
+        or "application/json" in (request.headers.get("Accept") or "")
+    )
+    dados = _ler_json_hub(request) if request.content_type == "application/json" else request.POST
+    try:
+        periodo = int(dados.get("periodo") or 30)
+    except (TypeError, ValueError):
+        periodo = 30
+    if periodo not in {7, 30, 90}:
+        periodo = 30
+
+    if not shopee_api_configurada():
+        erro = "Configure ACHADINHOS_SHOPEE_APP_ID e ACHADINHOS_SHOPEE_SECRET para sincronizar conversões."
+        if quer_json:
+            return JsonResponse({"ok": False, "erro": erro}, status=400)
+        messages.error(request, erro)
+        return redirect(f"{reverse('hub_metricas')}?periodo={periodo}")
+
+    try:
+        resumo = sincronizar_conversoes_shopee(dias=periodo)
+    except ErroShopee as exc:
+        if quer_json:
+            return JsonResponse({"ok": False, "erro": str(exc)}, status=502)
+        messages.error(request, str(exc))
+        return redirect(f"{reverse('hub_metricas')}?periodo={periodo}")
+
+    mensagem = (
+        f"Shopee ({periodo}d): {resumo.total_processadas} conversões sincronizadas "
+        f"({resumo.criadas} novas, {resumo.atualizadas} atualizadas · "
+        f"{resumo.atribuidas} atribuídas a grupos, {resumo.sem_atribuicao} sem atribuição)."
+    )
+    if quer_json:
+        return JsonResponse(
+            {
+                "ok": True,
+                "mensagem": mensagem,
+                "criadas": resumo.criadas,
+                "atualizadas": resumo.atualizadas,
+                "atribuidas": resumo.atribuidas,
+                "sem_atribuicao": resumo.sem_atribuicao,
+                "paginas": resumo.paginas_consultadas,
+                "truncado": resumo.truncado,
+            }
+        )
+    messages.success(request, mensagem)
+    return redirect(f"{reverse('hub_metricas')}?periodo={periodo}")
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +926,24 @@ def _ler_json_hub(request: HttpRequest) -> dict:
     except (UnicodeDecodeError, ValueError):
         return {}
     return dados if isinstance(dados, dict) else {}
+
+
+def _ordenacao_garimpo(dados):
+    try:
+        return OrdenacaoColetaShopee(int(dados.get("sort_type", OrdenacaoColetaShopee.PONTUACAO)))
+    except (ValueError, TypeError):
+        return OrdenacaoColetaShopee.PONTUACAO
+
+
+def _filtros_garimpo(dados):
+    campos = {**dados, "comissao_minima_percentual": dados.get("comissao_minima")}
+    for nome in FiltrosShopeeForm.Meta.localized_fields:
+        if campos.get(nome) not in ("", None):
+            campos[nome] = interpretar_decimal_br(campos[nome], nome)
+    form = FiltrosShopeeForm(campos)
+    if not form.is_valid():
+        raise ValidationError([f"{form.fields[k].label} — {v[0]}" for k, v in form.errors.items()])
+    return form.instance
 
 
 @operador_hub_required
@@ -733,58 +961,39 @@ def hub_api_garimpar_shopee(request: HttpRequest) -> JsonResponse:
 
     dados = _ler_json_hub(request)
     keyword = str(dados.get("keyword") or "").strip()[:120]
-    categoria = str(dados.get("categoria") or keyword or "Achadinhos Shopee").strip()[:160]
-    try:
-        sort_type = int(dados.get("sort_type") or 2)
-    except (TypeError, ValueError):
-        sort_type = 2
-    if sort_type not in {1, 2, 4, 5}:
-        sort_type = 2
+    categoria = str(dados.get("categoria") or keyword or "Geral Shopee").strip()[:160]
+    sort_type = _ordenacao_garimpo(dados)
+    destino = dados.get("canal_id")
+    ids = [destino] if destino else dados.get("destinos", [])
+    if not isinstance(ids, list) or any(not str(pk).isascii() or not str(pk).isdigit() or len(str(pk)) > 18 for pk in ids):
+        return JsonResponse({"ok": False, "erro": "Seleção de grupos inválida."}, status=400)
+    ids = {int(pk) for pk in ids}
+    canais = list(CanalDestino.objects.filter(pk__in=ids, ativo=True, aceita_shopee=True).order_by("nome", "pk"))
+    if len(canais) != len(ids):
+        return JsonResponse({"ok": False, "erro": "Selecione grupos ativos que aceitam a Shopee."}, status=400)
 
     try:
         limite = max(1, min(50, int(dados.get("limite") or 18)))
     except (TypeError, ValueError):
         limite = 18
 
-    preco_maximo = None
-    if dados.get("preco_maximo") not in (None, ""):
-        try:
-            preco_maximo = interpretar_decimal_br(dados["preco_maximo"], "preco_maximo")
-        except ValidationError:
-            return JsonResponse({"ok": False, "erro": "Preço máximo inválido (ex.: 89,90)."}, status=400)
-
-    comissao_minima = None
-    if dados.get("comissao_minima") not in (None, ""):
-        try:
-            comissao_minima = interpretar_decimal_br(dados["comissao_minima"], "comissao_minima")
-        except ValidationError:
-            return JsonResponse({"ok": False, "erro": "Comissão mínima inválida (ex.: 8)."}, status=400)
-
     agora = timezone.now()
-    res = None
-    ultimo_erro_sh = None
-    for tentativa_hub in range(2):
-        try:
-            res = buscar_ofertas_shopee(
-                observado_em=agora,
-                keyword=keyword,
-                categoria_destino=categoria,
-                sort_type=sort_type,
-                limite=limite,
-                preco_maximo=preco_maximo,
-                comissao_minima_pct=comissao_minima,
-            )
-            break
-        except ErroShopee as exc:
-            ultimo_erro_sh = exc
-            if exc.codigo != "10000" or tentativa_hub == 1:
-                return JsonResponse({"ok": False, "erro": str(exc)}, status=502)
+    try:
+        filtros = _filtros_garimpo(dados)
+        res = buscar_ofertas_shopee(
+            observado_em=agora, keyword=keyword, categoria_destino=categoria,
+            sort_type=OrdenacaoColetaShopee.para_api(sort_type), limite=limite, **filtros.filtros_shopee(),
+        )
+    except ValidationError as exc:
+        return JsonResponse({"ok": False, "erro": " ".join(exc.messages)}, status=400)
+    except ErroShopee as exc:
+        return JsonResponse({"ok": False, "erro": str(exc)}, status=502)
 
     itens_json = []
-    for item in res.registros:
+    aprovados = filtrar_precos_shopee(res, filtros.preco_maximo, agora)
+    for item, calculo, nota in classificar_shopee(aprovados, agora, sort_type):
         preco = item["preco"]
         taxa = item.get("taxa_comissao") or Decimal("0.00")
-        ganho_est = ((preco * taxa) / Decimal("100")).quantize(Decimal("0.01"))
         preco_orig = item.get("preco_original")
         titulo_limpo = limpar_titulo_seo_deterministico(item["titulo"])
         itens_json.append(
@@ -794,6 +1003,16 @@ def hub_api_garimpar_shopee(request: HttpRequest) -> JsonResponse:
                 "titulo": item["titulo"],
                 "titulo_limpo": titulo_limpo,
                 "categoria": item["categoria"],
+                "card": signing.dumps({k: str(v) if isinstance(v, (datetime, Decimal)) else v
+                                       for k, v in item.items()}, salt="garimpo.shopee", compress=True),
+                "preco_final_fmt": formatar_reais(calculo.preco_final),
+                "preco_final": str(calculo.preco_final),
+                "variante": item["variante"],
+                "cupom": calculo.instrucao_mensagem if calculo.aplicavel else "",
+                "avaliacao": str(item["avaliacao"]) if item.get("avaliacao") is not None else "",
+                "estoque_confirmado": item.get("estoque_confirmado") is True,
+                "categorias": res.categorias.get((item["vendedor_id"], item["anuncio_id"]), []),
+                "maximo_fmt": formatar_reais(item["preco_maximo_shopee"]) if item.get("preco_maximo_shopee") else "",
                 "url": item["url"],
                 "imagem_url": item["imagem_url"],
                 "preco": str(preco),
@@ -802,16 +1021,25 @@ def hub_api_garimpar_shopee(request: HttpRequest) -> JsonResponse:
                 "preco_original_fmt": formatar_reais(preco_orig) if preco_orig else "",
                 "desconto_pct": item.get("desconto_loja_percentual") or 0,
                 "taxa_comissao": str(taxa),
-                "ganho_estimado_fmt": formatar_reais(ganho_est),
+                "ganho_estimado_fmt": formatar_reais(nota.ganho_estimado),
+                "pontuacao": nota.total,
+                "motivos_pontuacao": nota.motivos,
                 "vendas": item.get("vendas") or 0,
             }
         )
 
+    previas = prever_grupos_shopee(canais, itens_json, agora)
+    if destino:
+        previa = previas[0]
+        res.ignorados.extend(previa["ignorados"])
+        itens_json = [dict(itens_json[p["indice"]], motivo_grupo=p["motivo"]) for p in previa["ordem"]]
     return JsonResponse(
         {
             "ok": True,
+            "previas_grupos": [] if destino else previas,
             "total": len(itens_json),
             "ignorados_total": len(res.ignorados),
+            "ignorados": res.ignorados,
             "ofertas": itens_json,
         }
     )
@@ -844,9 +1072,24 @@ def hub_api_enviar_card_fila(request: HttpRequest) -> JsonResponse:
         "canais_ids": canais_ids,
         "aprovar_direto": dados.get("aprovar_direto", False),
     }
+    observacao = None
+    if dados.get("card"):
+        try:
+            observacao = signing.loads(str(dados["card"]), salt="garimpo.shopee", max_age=300)
+        except signing.BadSignature:
+            return JsonResponse({"ok": False, "erro": "Prévia inválida ou vencida. Busque novamente."}, status=400)
+        for campo in ("observado_em", "oferta_ate"):
+            if observacao[campo]:
+                observacao[campo] = datetime.fromisoformat(observacao[campo])
+        for campo in ("preco", "taxa_comissao", "preco_maximo_shopee", "avaliacao"):
+            if observacao[campo] is not None:
+                observacao[campo] = Decimal(observacao[campo])
+        if observacao["oferta_ate"] and observacao["oferta_ate"] <= timezone.now():
+            return JsonResponse({"ok": False, "erro": "A promoção expirou. Busque novamente."}, status=400)
+        carga.update(observacao, url_afiliado="")
     try:
         resultado = capturar_oferta_1clique(
-            carga,
+            carga, observacao_shopee=observacao,
             origem_link=OrigemLink.PORTAL_MANUAL,
             agora=timezone.now(),
         )
@@ -879,9 +1122,13 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
     """Transforma o filtro atual do Garimpo Shopee em uma BuscaSalva automática 24h."""
     dados = _ler_json_hub(request)
     keyword = str(dados.get("keyword") or "").strip()[:120]
-    if not keyword:
+    try:
+        filtros = _filtros_garimpo(dados)
+    except ValidationError as exc:
+        return JsonResponse({"ok": False, "erro": " ".join(exc.messages)}, status=400)
+    if not keyword and not filtros.categoria_shopee_id:
         return JsonResponse(
-            {"ok": False, "erro": "Informe uma palavra-chave ou nicho para salvar no Piloto 24h."},
+            {"ok": False, "erro": "Informe a palavra-chave ou o ID de categoria da Shopee."},
             status=400,
         )
 
@@ -894,28 +1141,10 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
             status=400,
         )
 
-    preco_max = None
-    if dados.get("preco_maximo") not in (None, ""):
-        try:
-            preco_max = interpretar_decimal_br(dados["preco_maximo"], "preco_maximo")
-        except ValidationError:
-            return JsonResponse({"ok": False, "erro": "Preço máximo inválido."}, status=400)
-
-    comissao_min = None
-    if dados.get("comissao_minima") not in (None, ""):
-        try:
-            comissao_min = interpretar_decimal_br(dados["comissao_minima"], "comissao_minima")
-        except ValidationError:
-            return JsonResponse({"ok": False, "erro": "Comissão mínima inválida."}, status=400)
-
-    try:
-        sort_type = int(dados.get("sort_type") or 2)
-    except (TypeError, ValueError):
-        sort_type = 2
-
     if not isinstance(dados.get("auto_aprovar", False), bool):
         return JsonResponse({"ok": False, "erro": "Opção de aprovação inválida."}, status=400)
-    nome_base = f"Shopee 24h · {keyword.title()}"[:140]
+    rotulo = keyword.title() or f"Categoria {filtros.categoria_shopee_id}"
+    nome_base = f"Shopee 24h · {rotulo}"[:140]
     nome_final = nome_base
     suf = 2
     while BuscaSalva.objects.filter(nome=nome_final).exists():
@@ -927,9 +1156,8 @@ def hub_api_salvar_regra_shopee(request: HttpRequest) -> JsonResponse:
         plataforma=Plataforma.SHOPEE,
         termo=keyword,
         categoria=keyword.title()[:160],
-        preco_maximo=preco_max,
-        comissao_minima_percentual=comissao_min,
-        ordenacao_shopee=sort_type if sort_type in {1, 2, 4, 5} else 2,
+        **{k: getattr(filtros, k) for k in FiltrosShopeeForm.Meta.fields},
+        ordenacao_shopee=_ordenacao_garimpo(dados),
         apenas_disponiveis=True,
         apenas_elegiveis=True,
         canal_destino=canal,
@@ -959,7 +1187,8 @@ _SALT_PREVIA = "catalogo.estudio.v1"
 
 def _versao_estudio(pub):
     return [pub.pk, pub.estado, pub.destino_atual, pub.texto_mensagem, pub.modo_cupom,
-            pub.cupom_id, pub.estilo_publicacao, pub.canal.estilo_mensagem, pub.link_afiliado_id]
+            pub.cupom_id, pub.estilo_publicacao, pub.canal.estilo_mensagem, pub.link_afiliado_id,
+            list(perfil(pub.canal)), pub.editorial]
 
 
 def _selecionar_cupom(pub, escolha):
@@ -978,7 +1207,7 @@ def _selecionar_cupom(pub, escolha):
 @operador_hub_required
 @require_POST
 def hub_api_regerar_copy_ia(request: HttpRequest, pub_id: int) -> JsonResponse:
-    """Gera uma prévia assinada, sem gravar publicação, grupo ou observação."""
+    """Gera uma prévia assinada. Apenas o consumo de IA pode ser atualizado."""
     pub = get_object_or_404(Publicacao.objects.select_related("oferta", "canal", "cupom"), pk=pub_id)
     dados = _ler_json_hub(request)
     versao = _versao_estudio(pub)
@@ -995,10 +1224,11 @@ def hub_api_regerar_copy_ia(request: HttpRequest, pub_id: int) -> JsonResponse:
         "versao": versao, "observacao": obs.pk, "produto": pub.produto_revisado, "estilo": pub.estilo_publicacao,
         "salvar_estilo": dados.get("salvar_estilo_canal") is True,
         "cupom": pub.cupom_id if pub.modo_cupom == "especifico" else ("nenhum" if pub.modo_cupom == "nenhum" else ""),
-        "copy": [pub.gancho_criativo, pub.titulo_exibicao],
+        "copy": [pub.gancho_criativo, pub.titulo_exibicao], "editorial": pub.editorial,
     }, salt=_SALT_PREVIA, compress=True)
     return JsonResponse({
         "ok": True, "previa": previa, "gancho": pub.gancho_criativo,
+        "editorial": pub.editorial, "resumo_editorial": pub.resumo_editorial,
         "titulo_exibicao": pub.titulo_exibicao, "texto_mensagem": pub.texto_mensagem,
         "preco_final": str(pub.preco_efetivo), "codigo_cupom": pub.codigo_cupom_aplicado,
         "preco_original": str(obs.preco_original or ""),
@@ -1032,7 +1262,10 @@ def _aplicar_edicao(pub, dados, texto):
         if opcoes["versao"] != _versao_estudio(pub):
             raise ConflitoEstudio("A publicação ou o destino mudou. Atualize a página.")
         _selecionar_cupom(pub, opcoes["cupom"])
-        obs = preparar_rascunho(pub, timezone.now(), estilo_override=opcoes["estilo"], copy_previa=opcoes["copy"])
+        obs = preparar_rascunho(
+            pub, timezone.now(), estilo_override=opcoes["estilo"],
+            copy_previa=TextoEditorial(*opcoes["copy"], opcoes["editorial"]),
+        )
         if obs.pk != opcoes["observacao"] or opcoes.get("produto") != pub.produto_revisado:
             raise ConflitoEstudio("A oferta mudou. Gere outra prévia.")
         if opcoes["salvar_estilo"]:
@@ -1064,7 +1297,9 @@ def hub_api_salvar_texto_pub(request: HttpRequest, pub_id: int) -> JsonResponse:
             pub = Publicacao.objects.select_for_update().get(pk=pub.pk)
             if acao == "copiar":
                 diag = diagnosticar_publicacao(pub)
-                if (pub.estado != EstadoPublicacao.APROVADA or not diag.pronta or diag.cupom_alterado
+                if (pub.canal.tipo == TipoCanal.TELEGRAM or pub.canal.envio_automatico_whatsapp
+                        or pub.envio_reservado_em or pub.canal.excluido_em or pub.canal.pausado
+                        or pub.estado != EstadoPublicacao.APROVADA or not diag.pronta or diag.cupom_alterado
                         or not diag.link_ativo or pub.link_afiliado_id != diag.link_ativo.pk or texto != pub.texto_mensagem):
                     raise ConflitoEstudio("A oferta precisa ser revisada antes da cópia. Atualize a fila.")
                 return JsonResponse({"ok": True, "texto_mensagem": pub.texto_mensagem})
@@ -1078,36 +1313,41 @@ def hub_api_salvar_texto_pub(request: HttpRequest, pub_id: int) -> JsonResponse:
 
 @operador_hub_required
 @require_GET
+@never_cache
 def hub_api_whatsapp_status(request: HttpRequest) -> JsonResponse:
     status = obter_status_whatsapp()
     grupos = []
     if status.get("connected") and request.GET.get("incluir_grupos") == "1":
         try:
             grupos = listar_grupos_whatsapp()
-        except ErroWhatsApp:
-            grupos = []
+        except ErroWhatsApp as exc:
+            status["last_error"] = str(exc)
     return JsonResponse({"ok": True, "whatsapp": status, "grupos": grupos})
 
 
 @operador_hub_required
 @require_POST
+@never_cache
 def hub_api_whatsapp_acao(request: HttpRequest) -> JsonResponse:
     dados = _ler_json_hub(request)
     acao = str(dados.get("acao") or "").strip()
     try:
         if acao == "conectar":
             res = iniciar_conexao_whatsapp()
-            return JsonResponse({"ok": True, "resultado": res, "whatsapp": obter_status_whatsapp()})
+            status = obter_status_whatsapp()
+            if res.get("qr_data_url") and not status["connected"]:
+                status.update(qr_data_url=res["qr_data_url"], state="qr_ready")
+            return JsonResponse({"ok": True, "whatsapp": status})
         if acao == "desconectar":
             desconectar_whatsapp()
             return JsonResponse({"ok": True, "whatsapp": obter_status_whatsapp()})
         if acao == "testar_envio":
             jid = str(dados.get("jid") or "").strip()
-            msg_id = enviar_mensagem_whatsapp(
-                jid=jid,
+            msg_id = enviar_teste(
+                TipoCanal.WHATSAPP, jid,
                 texto="✅ *Achadinhos Hub conectado!* Teste de disparo automático concluído com sucesso.",
             )
-            return JsonResponse({"ok": True, "mensagem": f"Mensagem de teste entregue (ID {msg_id})!"})
+            return JsonResponse({"ok": True, "mensagem": f"Mensagem de teste aceita (ID {msg_id})!"})
     except ErroWhatsApp as exc:
         return JsonResponse({"ok": False, "erro": str(exc)}, status=400)
     return JsonResponse({"ok": False, "erro": "Ação desconhecida."}, status=400)
@@ -1143,19 +1383,14 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
         elif acao == "testar_grupo":
             canal = get_object_or_404(CanalDestino, pk=int(request.POST.get("canal_id") or 0), ativo=True)
             texto = f"Mensagem de teste do Achadinhos para {canal.nome}."
-            if canal.tipo == TipoCanal.WHATSAPP:
-                enviar_mensagem_whatsapp(jid=canal.identificador_externo, texto=texto)
-            elif canal.tipo == TipoCanal.TELEGRAM:
-                enviar_mensagem_telegram(chat_id=canal.identificador_externo, texto=texto)
-            else:
-                raise ValidationError("Escolha um grupo do WhatsApp ou Telegram.")
+            enviar_teste(canal.tipo, canal.identificador_externo, texto)
             messages.success(request, f"Mensagem de teste enviada para {canal.nome}.")
 
         elif acao == "alternar_pausa_global":
             cfg = ConfiguracaoMotor.obter()
             cfg.pausa_global = not cfg.pausa_global
             cfg.motivo_pausa = "Pausado pelo operador no Hub" if cfg.pausa_global else ""
-            cfg.save()
+            cfg.save(update_fields=["pausa_global", "motivo_pausa", "atualizado_em"])
             messages.success(
                 request,
                 "Motor 24h pausado." if cfg.pausa_global else "Motor 24h ativado e pronto para disparos!",
@@ -1163,7 +1398,7 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
 
         elif acao == "rodar_ciclo_agora":
             simular = request.POST.get("modo") == "simular"
-            exec_res = executar_ciclo_motor(simular=simular, agora=agora, max_por_ciclo=5)
+            exec_res = executar_ciclo_painel(request.POST.get("modo"))
             if simular:
                 messages.info(
                     request,
@@ -1209,26 +1444,38 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
                     CanalDestino.objects.filter(pk=canal.pk).update(excluido_em=None, ativo=True, pausado=True)
                     messages.success(request, f"Grupo '{canal.nome}' restaurado com os envios pausados.")
 
-        elif acao == "alternar_pausa_canal":
+        elif acao in {"alternar_pausa_canal", "confirmar_conexao_grupo"}:
             visiveis = CanalDestino.objects.filter(excluido_em__isnull=True)
             canal = get_object_or_404(visiveis, pk=int(request.POST.get("canal_id") or 0))
+            confirmar = acao == "confirmar_conexao_grupo"
+            if confirmar != canal.requer_confirmacao_whatsapp:
+                raise ValidationError("A conexão mudou. Atualize a lista de grupos antes de continuar.")
             if canal.pausado and canal.tipo == TipoCanal.TELEGRAM:
                 try:
                     verificar_destino_telegram(canal.identificador_externo, token=obter_token_telegram())
                 except ErroTelegram:
                     raise ValidationError("Confirme se o bot do Telegram está no grupo e pode publicar.") from None
-            elif canal.pausado and canal.tipo == TipoCanal.WHATSAPP and canal.envio_automatico_whatsapp:
-                if not any(g["jid"] == canal.identificador_externo and g.get("pode_publicar", True) for g in listar_grupos_whatsapp()):
+            elif (canal.pausado or confirmar) and canal.tipo == TipoCanal.WHATSAPP and canal.envio_automatico_whatsapp:
+                if not any(g["jid"] == canal.identificador_externo and g.get("pode_publicar") is True for g in listar_grupos_whatsapp()):
                     raise ValidationError("Conecte um número de WhatsApp com permissão para publicar nesse grupo.")
+            atual = visiveis.filter(
+                pk=canal.pk, identificador_externo=canal.identificador_externo,
+                pausado=canal.pausado, vinculo_whatsapp=canal.vinculo_whatsapp,
+            )
+            if confirmar:
+                if not atual.update(vinculo_whatsapp=identidade_provedor(), pausado=True):
+                    raise ValidationError("O grupo mudou. Atualize a página.")
+                messages.success(request, "Conexão confirmada. Confira a fila antes de ativar os envios.")
+                return redirect(proximo)
             canal.pausado = not canal.pausado
-            if not visiveis.filter(pk=canal.pk).update(pausado=canal.pausado):
-                raise ValidationError("Este grupo foi excluído do Hub.")
+            if not atual.update(pausado=canal.pausado):
+                raise ValidationError("O grupo mudou. Atualize a página.")
             messages.success(
                 request,
                 f"Canal '{canal.nome}' {'pausado' if canal.pausado else 'retomado'}.",
             )
 
-        elif acao in {"aprovar_pub", "disparar_agora", "descartar_pub", "encerrar_pub", "voltar_revisao", "confirmar_manual", "confirmar_incerto", "liberar_incerto"}:
+        elif acao in {"aprovar_pub", "disparar_agora", "descartar_pub", "encerrar_pub", "voltar_revisao", "confirmar_manual", "duvida_manual", "confirmar_incerto", "liberar_incerto"}:
             pub = get_object_or_404(
                 Publicacao.objects.select_related("oferta", "canal"),
                 pk=int(request.POST.get("pub_id") or 0),
@@ -1241,8 +1488,12 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
             elif acao == "disparar_agora":
                 enviar_publicacao_planejada(pub)
                 messages.success(request, f"Disparo enviado para {pub.canal.nome}!")
+            elif acao == "duvida_manual":
+                indicar_duvida_manual(pub, agora=agora)
+                messages.info(request, "Envio em dúvida. Aguarde dois minutos e confira o grupo antes de liberar.")
+                return redirect(reverse("hub_fila") + "?aba=envio_incerto")
             elif acao == "confirmar_manual":
-                publicar_manualmente(pub, agora=agora)
+                publicar_manualmente(pub, agora=agora, exigir_assistida=True)
                 messages.success(request, f"Publicação manual registrada para {pub.canal.nome}.")
             elif acao == "descartar_pub":
                 descartar_publicacao(pub, motivo="Descartado no Hub", agora=agora)
@@ -1357,19 +1608,7 @@ def hub_acao_post(request: HttpRequest) -> HttpResponse:
                 resultado = "1 oferta corresponde" if total == 1 else f"{total} ofertas correspondem"
                 messages.success(request, f"Busca '{busca.nome}' concluída. {resultado} aos filtros no catálogo do Hub.")
             elif consultar_agora:
-                cfg = ConfiguracaoMotor.obter()
-                if busca.abastecer_fila and not cfg.pausa_global and servico_recente(cfg, agora):
-                    messages.info(request, "Busca solicitada. A automação vai rodá-la na próxima rodada.")
-                else:
-                    try:
-                        coletar_fontes_automaticas_do_motor(busca_id=busca.pk, solicitacao=agora)
-                    except (ErroColeta, ErroShopee, ValidationError):
-                        BuscaSalva.objects.filter(pk=busca.pk, abastecer_fila=False, coleta_solicitada_em=agora).update(
-                            coleta_solicitada_em=None,
-                        )
-                        raise
-                    if BuscaSalva.objects.filter(pk=busca.pk, ultima_coleta_remota_em__gte=agora).exists():
-                        messages.success(request, "Busca concluída. Veja a data da última busca abaixo.")
+                messages.info(request, processar_solicitacao_busca(busca, agora))
 
         elif acao == "excluir_busca":
             busca = get_object_or_404(BuscaSalva, pk=int(request.POST.get("busca_id") or 0))

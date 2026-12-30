@@ -72,6 +72,83 @@
   </section>
 </div>
 
+<!-- Conciliação de Conversões Shopee por Sub_id -->
+<section class="hub-card" style="margin-bottom:22px;">
+  <div class="hub-card-header" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+    <div>
+      <h2 class="hub-card-title">Comissões Shopee por grupo ({{ periodo_dias }} dias)</h2>
+      <p style="margin:3px 0 0;font-size:0.82rem;color:var(--text-muted);">
+        Conciliação oficial via <code>conversionReport</code> cruzada pelos <code>Sub_ids</code> de cada grupo.
+        {% if resumo_conversoes.ultima_sync %}
+          Última sincronização em {{ resumo_conversoes.ultima_sync|date:"d/m/Y H:i" }}.
+        {% else %}
+          Nenhuma sincronização realizada ainda.
+        {% endif %}
+      </p>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+      <a href="?periodo=7" class="btn btn-sm{% if periodo_dias == 7 %} btn-primary{% endif %}">7 dias</a>
+      <a href="?periodo=30" class="btn btn-sm{% if periodo_dias == 30 %} btn-primary{% endif %}">30 dias</a>
+      <a href="?periodo=90" class="btn btn-sm{% if periodo_dias == 90 %} btn-primary{% endif %}">90 dias</a>
+      {% if shopee_ok %}
+        <form method="post" action="{% url 'hub_api_sincronizar_conversoes_shopee' %}" style="margin:0;">
+          {% csrf_token %}
+          <input type="hidden" name="periodo" value="{{ periodo_dias }}">
+          <button type="submit" class="btn btn-sm btn-primary">Sincronizar Shopee</button>
+        </form>
+      {% endif %}
+    </div>
+  </div>
+
+  <div class="kpi-grid" style="margin-bottom:16px;">
+    <div class="kpi-card">
+      <span class="kpi-label">Comissão pendente</span>
+      <span class="kpi-value" style="color:var(--warn);">R$ {{ resumo_conversoes.pendentes_valor|floatformat:2 }}</span>
+      <span class="kpi-foot">{{ resumo_conversoes.pendentes_qtd }} conversão(ões) em análise</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Comissão aprovada</span>
+      <span class="kpi-value" style="color:var(--ok);">R$ {{ resumo_conversoes.aprovadas_valor|floatformat:2 }}</span>
+      <span class="kpi-foot">{{ resumo_conversoes.aprovadas_qtd }} conversão(ões) confirmadas</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Comissão cancelada</span>
+      <span class="kpi-value" style="color:var(--text-muted);">R$ {{ resumo_conversoes.canceladas_valor|floatformat:2 }}</span>
+      <span class="kpi-foot">{{ resumo_conversoes.canceladas_qtd }} cancelada(s)/estornada(s)</span>
+    </div>
+    <div class="kpi-card">
+      <span class="kpi-label">Entregas WhatsApp (30d)</span>
+      <span class="kpi-value" style="color:var(--brand-primary);">{{ modos_entrega_wa.cartao }}</span>
+      <span class="kpi-foot">Cartão clicável · {{ modos_entrega_wa.foto }} foto · {{ modos_entrega_wa.texto }} texto · {{ modos_entrega_wa.manual }} manual</span>
+    </div>
+  </div>
+
+  {% if conversoes_por_grupo %}
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      {% for g in conversoes_por_grupo %}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:11px 13px;border:1px solid var(--border);border-radius:10px;background:var(--bg-input);">
+          <div>
+            <strong>{{ g.grupo }}</strong>
+            {% if g.sem_atribuicao %}
+              <span class="badge" style="margin-left:6px;">Sub_id não identificado</span>
+            {% endif %}
+            <div style="font-size:0.78rem;color:var(--text-muted);">{{ g.pedidos }} conversão(ões) no período</div>
+          </div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;font-size:0.84rem;">
+            <span>Pendente: <strong>R$ {{ g.pendente|floatformat:2 }}</strong></span>
+            <span>Aprovada: <strong style="color:var(--ok);">R$ {{ g.aprovada|floatformat:2 }}</strong></span>
+            <span style="color:var(--text-muted);">Cancelada: R$ {{ g.cancelada|floatformat:2 }}</span>
+          </div>
+        </div>
+      {% endfor %}
+    </div>
+  {% else %}
+    <div style="color:var(--text-muted);font-size:0.86rem;">
+      Nenhuma conversão Shopee registrada neste período. Use <strong>Sincronizar Shopee</strong> para consultar o relatório oficial.
+    </div>
+  {% endif %}
+</section>
+
 <!-- Rastreio de Sub_ids e Conciliação de Vendas -->
 <section class="hub-card">
   <div class="hub-card-header">

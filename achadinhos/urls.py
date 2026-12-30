@@ -4,6 +4,7 @@ from django.urls import path
 from django.urls import reverse_lazy
 from django.views.generic import RedirectView
 
+from .saude import saude
 from catalogo import views_hub, views_operacao
 
 
@@ -12,12 +13,14 @@ admin.site.site_title = "Achadinhos"
 admin.site.index_title = "Painel de curadoria"
 
 urlpatterns = [
+    path("saude/", saude, name="saude"),
     path("", RedirectView.as_view(pattern_name="hub_dashboard", permanent=False)),
     # Achadinhos Hub — Central Principal do Afiliado
     path("hub/", views_hub.hub_dashboard, name="hub_dashboard"),
     path("hub/entrar/", LoginView.as_view(template_name="catalogo/hub/login.html", next_page=reverse_lazy("hub_dashboard")), name="hub_login"),
     path("hub/sair/", LogoutView.as_view(next_page=reverse_lazy("hub_login")), name="hub_logout"),
     path("hub/garimpo/", views_hub.hub_garimpo, name="hub_garimpo"),
+    path("hub/historico/", views_hub.hub_historico, name="hub_historico"),
     path("hub/fila/", views_hub.hub_fila, name="hub_fila"),
     path("hub/canais/", views_hub.hub_canais, name="hub_canais"),
     path("hub/canais/<int:canal_id>/", views_hub.hub_canais, name="hub_editar_canal"),
@@ -36,6 +39,7 @@ urlpatterns = [
     path("hub/api/whatsapp/acao/", views_hub.hub_api_whatsapp_acao, name="hub_api_whatsapp_acao"),
     path("hub/api/telegram/", views_hub.hub_api_telegram, name="hub_api_telegram"),
     path("hub/api/automacao/", views_hub.hub_api_automacao, name="hub_api_automacao"),
+    path("hub/api/sincronizar-conversoes-shopee/", views_hub.hub_api_sincronizar_conversoes_shopee, name="hub_api_sincronizar_conversoes_shopee"),
     # Painel Mobile Legado + Radar ML + API da Extensão Chrome
     path("controle/", views_operacao.painel_controle_mobile, name="painel_controle_mobile"),
     path("controle/acao/", views_operacao.acao_controle_mobile, name="acao_controle_mobile"),

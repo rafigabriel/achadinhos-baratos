@@ -12,7 +12,7 @@ from django.urls import path, reverse
 
 from .coleta import executar_coleta, executar_coleta_shopee
 from .conectores.mercado_livre import ErroColeta
-from .models import CanalDestino, OrdenacaoColetaShopee, Plataforma
+from .models import BuscaSalva, CanalDestino, OrdenacaoColetaShopee, Plataforma
 
 
 class ColetaForm(forms.Form):
@@ -30,6 +30,10 @@ class ColetaForm(forms.Form):
 
 
 class ColetaShopeeForm(forms.Form):
+    categoria_shopee_id = BuscaSalva._meta.get_field("categoria_shopee_id").formfield()
+    desconto_minimo_percentual = BuscaSalva._meta.get_field("desconto_minimo_percentual").formfield()
+    vendas_minimas = BuscaSalva._meta.get_field("vendas_minimas").formfield()
+    avaliacao_minima = BuscaSalva._meta.get_field("avaliacao_minima").formfield(localize=True)
     termo = forms.CharField(
         label="Palavra-chave (opcional)",
         max_length=160,
@@ -168,6 +172,11 @@ class ExecucaoColetaAdmin(admin.ModelAdmin):
                     coleta_id=identificador,
                     keyword=dados["termo"],
                     categoria_destino=dados["categoria"],
+                    categoria_shopee_id=dados["categoria_shopee_id"],
+                    vendas_minimas=dados["vendas_minimas"],
+                    avaliacao_minima=dados["avaliacao_minima"],
+                    desconto_minimo_percentual=dados["desconto_minimo_percentual"],
+                    considerar_cupom_no_preco_maximo=True,
                     sort_type=dados["ordenacao"],
                     limite=dados["limite"],
                     preco_maximo=dados["preco_maximo"],

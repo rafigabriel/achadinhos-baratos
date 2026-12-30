@@ -41,7 +41,8 @@ from catalogo.servicos import (
     registrar_link_afiliado,
     registrar_observacao,
 )
-from catalogo.whatsapp import ErroWhatsAppIncerto, _requisitar_bridge
+from catalogo.whatsapp import ErroWhatsAppIncerto
+from catalogo.provedores.bridge import _requisitar_bridge
 
 
 def _png_bytes_teste() -> bytes:
@@ -76,10 +77,10 @@ class InicializacaoBridgeTests(SimpleTestCase):
 
     def test_timeout_apos_iniciar_ponte_mantem_resultado_do_envio_incerto(self):
         with (
-            patch("catalogo.whatsapp.urlopen", side_effect=[
+            patch("catalogo.provedores.bridge.abrir_http", side_effect=[
                 URLError(ConnectionRefusedError()), TimeoutError(),
             ]) as http,
-            patch("catalogo.whatsapp.garantir_bridge_whatsapp_local", return_value=True) as iniciar,
+            patch("catalogo.provedores.bridge.garantir_bridge_whatsapp_local", return_value=True) as iniciar,
             self.assertRaises(ErroWhatsAppIncerto),
         ):
             _requisitar_bridge("/send", metodo="POST", operacao_envio=True)
@@ -263,13 +264,14 @@ class HubCopyIAWhatsAppTests(TestCase):
             canal=self.canal_wa_vitrine,
             criada_em=self.base_em,
         )
-        self.assertIn("*28% DE DESCONTO*", pub_vitrine.texto_mensagem)
+        self.assertNotIn("28% DE DESCONTO", pub_vitrine.texto_mensagem)
+        self.assertTrue(pub_vitrine.texto_mensagem.startswith("*"))
         self.assertFalse(pub_vitrine.texto_mensagem.startswith("🔥 "))
         self.assertIn("De: ~R$ 89,90~", pub_vitrine.texto_mensagem)
         self.assertIn("💥 *Por: R$ 64,73*", pub_vitrine.texto_mensagem)
-        self.assertIn("🛒 *Compre aqui:*\nhttps://s.shopee.com.br/3qPJtrNfvh", pub_vitrine.texto_mensagem)
-        self.assertIn("publicidade", pub_vitrine.texto_mensagem.lower())
-        self.assertIn("Posso receber comissão", pub_vitrine.texto_mensagem)
+        self.assertIn("🛒 *Compre aqui:* https://s.shopee.com.br/3qPJtrNfvh", pub_vitrine.texto_mensagem)
+        self.assertNotIn("publicidade", pub_vitrine.texto_mensagem.lower())
+        self.assertNotIn("Posso receber comissão", pub_vitrine.texto_mensagem)
 
         # Caso 2: Estilo Direto / Lobão (ML c/ preço riscado R$ 85 -> R$ 40 + Cupom R$ 9 = R$ 31 / -64%)
         Cupom.objects.create(
@@ -306,14 +308,16 @@ class HubCopyIAWhatsAppTests(TestCase):
             criada_em=self.base_em,
         )
         self.assertIn("💵 De ~R$ 85,00~ por *R$ 31,00* (-64%)", pub_direta.texto_mensagem)
-        primeira_linha = pub_direta.texto_mensagem.splitlines()[2]
+        primeira_linha = pub_direta.texto_mensagem.splitlines()[0]
         self.assertTrue(primeira_linha.startswith("🔥 *"))
         self.assertTrue(primeira_linha.endswith("*"))
         self.assertTrue(primeira_linha.isupper())
         self.assertIn("🎟️ Cupom: *MELISUPERCLUB*", pub_direta.texto_mensagem)
         self.assertIn("👉 https://meli.la/1QHuQbW", pub_direta.texto_mensagem)
+        self.assertNotIn("Publicidade", pub_direta.texto_mensagem)
+        self.assertNotIn("Posso receber comissão", pub_direta.texto_mensagem)
 
-    def test_shopee_conector_calcula_preco_original_por_price_discount_rate(self):
+    def test_shopee_conector_nao_inventa_preco_original_por_price_discount_rate(self):
         def transporte_falso(query: str) -> dict:
             self.assertIn("priceDiscountRate", query)
             return {
@@ -340,7 +344,7 @@ class HubCopyIAWhatsAppTests(TestCase):
         self.assertEqual(len(lote.registros), 1)
         reg = lote.registros[0]
         self.assertEqual(reg["desconto_loja_percentual"], 28)
-        self.assertEqual(reg["preco_original"], Decimal("89.90"))
+        self.assertIsNone(reg["preco_original"])
 
     def test_transporte_whatsapp_motor_reserva_duravel_cadencia_chip_e_foto_sem_carimbo(self):
         # Cria 1 oferta aprovada em cada um dos 2 grupos de WhatsApp do mesmo chip (whatsapp:padrao)

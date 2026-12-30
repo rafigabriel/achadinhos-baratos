@@ -132,7 +132,7 @@ class InterfaceHubTests(TestCase):
                 titulo=oferta.titulo, url=oferta.url, categoria=oferta.categoria,
             )
         self.assertContains(self.client.get(reverse("hub_automacao")), "Buscar agora em Cafeteiras da Amazon")
-        with patch("catalogo.views_hub.coletar_fontes_automaticas_do_motor") as coleta:
+        with patch("catalogo.automacao_hub.coletar_fontes_automaticas_do_motor") as coleta:
             resposta = self.client.post(reverse("hub_acao_post"), {
                 "acao": "buscar_agora", "busca_id": busca.pk, "next": reverse("hub_automacao"),
             }, follow=True)

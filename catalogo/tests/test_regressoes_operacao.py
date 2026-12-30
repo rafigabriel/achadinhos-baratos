@@ -109,9 +109,9 @@ class RegressaoOperacaoTests(TestCase):
         pub.refresh_from_db()
         self.assertEqual(pub.estado, "aprovada")
 
-    def test_r04_bloqueia_divergencia_e_preserva_identificacao(self):
+    def test_r04_bloqueia_divergencia_e_preserva_link(self):
         pub = self.capturar()
-        self.assertIn("Publicidade", pub.texto_mensagem)
+        self.assertNotIn("Publicidade", pub.texto_mensagem)
         for alterado in (pub.texto_mensagem.replace("100,00", "1,00"),
                          pub.texto_mensagem + "?outra=1", pub.texto_mensagem.replace("220V", "110V")):
             with self.subTest(alterado=alterado), self.assertRaises(ValidationError):
@@ -177,7 +177,7 @@ class RegressaoOperacaoTests(TestCase):
                     with self.assertRaises(ValidationError):
                         acao(pub, agora=self.agora + timedelta(seconds=segundos))
             return "id-ficticio", False
-        with patch("catalogo.motor.despachar_midia_ou_texto_whatsapp", side_effect=responder):
+        with patch("catalogo.entregas.despachar_midia_ou_texto_whatsapp", side_effect=responder):
             ciclo = executar_ciclo_motor(simular=False, agora=self.agora)
         pub.refresh_from_db()
         self.assertEqual((ciclo.enviadas, pub.estado), (1, "publicada"))
@@ -187,7 +187,7 @@ class RegressaoOperacaoTests(TestCase):
         def responder(**kwargs):
             Publicacao.objects.filter(pk=pub.pk).update(estado="aprovada", envio_reservado_em=None)
             return "id-ficticio", False
-        with patch("catalogo.motor.despachar_midia_ou_texto_whatsapp", side_effect=responder):
+        with patch("catalogo.entregas.despachar_midia_ou_texto_whatsapp", side_effect=responder):
             ciclo = executar_ciclo_motor(simular=False, agora=self.agora)
         self.assertEqual((ciclo.enviadas, ciclo.erros), (0, 1))
         pub.refresh_from_db()
@@ -223,7 +223,7 @@ class RegressaoOperacaoTests(TestCase):
         url = reverse("admin:catalogo_publicacao_change", args=[pub.pk])
         campos = {"texto_mensagem": pub.texto_mensagem, "_publicar_telegram": "Enviar"}
         with patch("catalogo.motor.obter_token_telegram", return_value="token"), patch(
-            "catalogo.motor.despachar_midia_ou_texto_telegram", return_value=(111, False)
+            "catalogo.entregas.despachar_midia_ou_texto_telegram", return_value=(111, False)
         ) as transporte:
             self.client.post(reverse("acao_controle_mobile"), {"acao": "disparar_agora", "pub_id": pub.pk})
             with self.captureOnCommitCallbacks(execute=True):
@@ -254,7 +254,7 @@ class RegressaoOperacaoTests(TestCase):
 
     def test_r07_recusa_do_provedor_e_nova_tentativa_explicita(self):
         pub = self.capturar()
-        with patch("catalogo.motor.despachar_midia_ou_texto_whatsapp",
+        with patch("catalogo.entregas.despachar_midia_ou_texto_whatsapp",
                    side_effect=[ErroWhatsAppDefinitivo("Grupo indisponível"), ("id-1", False)]) as transporte:
             for status, estado in ((400, "em_revisao"), (200, "publicada")):
                 resp = self.post(pub, "salvar_texto_pub", acao="disparar", texto_mensagem=pub.texto_mensagem)
@@ -275,7 +275,7 @@ class RegressaoOperacaoTests(TestCase):
                 return {"data": {"productOfferV2": {"nodes": [item], "pageInfo": {"hasNextPage": False}}}}
             rodada = self.agora + timedelta(minutes=i * 6)
             coletar_fontes_automaticas_do_motor(agora=rodada, transporte_shopee=fonte)
-            abastecer_fila_pelas_buscas(agora=rodada)
+            abastecer_fila_pelas_buscas(agora=rodada, emitir_links_shopee=True, transporte_shopee=fonte)
         plano = planejar_fila_motor(agora=rodada)
         self.assertEqual(len(plano), 2)
         self.assertEqual(plano[0].acao, "pronta_agora")

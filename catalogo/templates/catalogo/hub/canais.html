@@ -12,16 +12,23 @@
       {% for item in canais_detalhe %}{% with c=item.obj %}
         <li>
           <strong>{{ c.nome }}</strong>
-          <p class="hub-help">{% if c.tipo == 'whatsapp' %}WhatsApp{% else %}Telegram{% endif %} · {% if not c.ativo %}Desativado{% elif c.pausado %}Pausado{% else %}Envios liberados{% endif %}</p>
+          <p class="hub-help">{% if c.tipo == 'whatsapp' %}WhatsApp{% else %}Telegram{% endif %} · {% if not c.ativo %}Desativado{% elif c.requer_confirmacao_whatsapp %}Confirme a nova conexão antes de ativar{% elif c.pausado %}Pausado{% else %}Envios liberados{% endif %}</p>
+          <p class="hub-help">{{ c.quarentena_horas }}h sem repetir · {{ c.get_escopo_quarentena_display }}{% if c.diversidade_posts %} · Comparar {{ c.diversidade_posts }} post(s) recentes{% endif %}</p>
+          <p class="hub-help">{{ c.get_tom_editorial_display }} · {{ c.get_emojis_editoriais_display }} · {% if c.usar_gancho_ia %}{{ item.modelo_ia }}{% else %}IA desligada{% endif %}</p>
+          {% if c.usar_gancho_ia or item.uso %}
+            <p class="hub-help">IA hoje · {{ item.uso.chamadas|default:0 }} de {{ c.limite_ia_diario }} consultas · {{ item.uso.aceitas|default:0 }} frases aceitas · {{ item.uso.tokens|default:0 }} tokens informados</p>
+          {% endif %}
+          {% if c.termos_preferidos %}<p class="hub-help">Priorizar · {{ c.termos_preferidos }}</p>{% endif %}
+          {% if c.termos_excluidos %}<p class="hub-help">Excluir · {{ c.termos_excluidos }}</p>{% endif %}
           <p>{% if c.operar_24h %}Qualquer horário{% else %}Das {{ c.janela_inicio|time:'H:i' }} às {{ c.janela_fim|time:'H:i' }}{% endif %} · {{ item.enviadas_hoje }} de {{ c.limite_diario }} hoje · Pelo menos {{ item.intervalo_min }} min entre posts</p>
           <div class="hub-actions">
             <a class="btn btn-sm" href="{% url 'hub_editar_canal' c.pk %}#configurar-grupos">Editar</a>
             <form method="post" action="{% url 'hub_acao_post' %}">
               {% csrf_token %}
-              <input type="hidden" name="acao" value="alternar_pausa_canal">
+              <input type="hidden" name="acao" value="{% if c.requer_confirmacao_whatsapp %}confirmar_conexao_grupo{% else %}alternar_pausa_canal{% endif %}">
               <input type="hidden" name="canal_id" value="{{ c.pk }}">
               <input type="hidden" name="next" value="{% url 'hub_canais' %}">
-              <button class="btn btn-sm">{% if c.pausado %}Ativar envios{% else %}Pausar envios{% endif %}</button>
+              <button class="btn btn-sm">{% if c.requer_confirmacao_whatsapp %}Confirmar conexão{% elif c.pausado %}Ativar envios{% else %}Pausar envios{% endif %}</button>
             </form>
             {% if c.identificador_externo and c.ativo %}
               <form method="post" action="{% url 'hub_acao_post' %}"
@@ -75,14 +82,15 @@
         <legend>Escolher o grupo</legend>
         {{ form_grupo.tipo.as_field_group }}
         <div id="grupo-whatsapp" class="hub-stack">
+          <p class="hub-help">{% if status_wa.provedor == "evolution" %}Conexão via Evolution API{% elif status_wa.provedor == "desativado" %}WhatsApp desativado{% else %}Conexão pela ponte local{% endif %}</p>
           <div class="hub-actions">
             <button type="button" class="btn" id="wa-conectar">{% if status_wa.connected %}Reconectar WhatsApp{% else %}Conectar WhatsApp{% endif %}</button>
             <button type="button" class="btn" id="wa-atualizar">Atualizar lista de grupos</button>
           </div>
           <p id="wa-estado" class="hub-help" role="status" data-estado="{{ status_wa.state }}">
-            {% if status_wa.connected %}WhatsApp conectado
-            {% elif not status_wa.bridge_online %}WhatsApp indisponível. Verifique se o Hub está aberto no computador.
-            {% elif status_wa.last_error %}{{ status_wa.last_error }}
+            {% if status_wa.last_error %}{{ status_wa.last_error }}
+            {% elif status_wa.connected %}WhatsApp conectado
+            {% elif not status_wa.bridge_online %}WhatsApp indisponível. Confira o serviço configurado.
             {% elif status_wa.qr_data_url %}Escaneie o QR Code com o celular.
             {% elif status_wa.state == 'needs_pairing' %}Clique em Conectar WhatsApp para vincular o aparelho.
             {% else %}Aguardando conexão do WhatsApp.
@@ -129,6 +137,49 @@
         <p class="hub-help" id="resumo-grupo" aria-live="polite">O limite diário vale para todas as lojas do grupo.</p>
       </fieldset>
       <fieldset class="hub-stack">
+        <legend>Texto das ofertas</legend>
+        {{ form_grupo.estilo_mensagem.as_field_group }}
+        <p class="hub-help">Os formatos curto, com destaque e em blocos permitem uma abertura. A oferta detalhada e as mensagens da Amazon não usam abertura.</p>
+        {{ form_grupo.nicho_editorial.as_field_group }}
+        <div class="form-grid">
+          <div>{{ form_grupo.tom_editorial.as_field_group }}</div>
+          <div>{{ form_grupo.tamanho_abertura.as_field_group }}</div>
+        </div>
+        {{ form_grupo.emojis_editoriais.as_field_group }}
+        <p class="hub-help">No WhatsApp, “Oferta com destaque” usa uma chamada em maiúsculas, emojis ligados ao produto e o link na mesma linha de “Compre aqui”. O preço anterior só aparece se for maior que o atual.</p>
+        {{ form_grupo.evitar_na_abertura.as_field_group }}
+        <p class="hub-help">Separe as expressões por vírgula. Esta lista só afeta a frase de abertura.</p>
+        <label class="hub-choice">{{ form_grupo.limpar_titulo_ia }} Enxugar o título mantendo medidas e modelo</label>
+        <label class="hub-choice">{{ form_grupo.usar_gancho_ia }} Usar o Gemini para sugerir a abertura</label>
+        <div class="form-grid">
+          <div>{{ form_grupo.modelo_ia.as_field_group }}</div>
+          <div>{{ form_grupo.limite_ia_diario.as_field_group }}</div>
+        </div>
+        <p class="hub-help">{% if integracoes.gemini %}Chave do Gemini configurada.{% else %}Sem chave do Gemini, o Hub usa frases locais.{% endif %} O limite inclui prévias e tentativas com erro. Use zero para suspender consultas. Com IA ativa, a ficha do produto, o perfil e exemplos de aberturas recentes são enviados ao Gemini.</p>
+      </fieldset>
+      <fieldset class="hub-stack">
+        <legend>Preferências de ofertas</legend>
+        <p class="hub-help">Filtros opcionais. Separe palavras ou expressões por vírgula, por exemplo “cafeteira, panela de pressão”.</p>
+        {{ form_grupo.termos_preferidos.as_field_group }}
+        <p class="hub-help">A prioridade muda a ordem das buscas automáticas. Outras ofertas continuam elegíveis.</p>
+        {{ form_grupo.termos_excluidos.as_field_group }}
+        <div class="form-grid">
+          <div>{{ form_grupo.preco_minimo_grupo.as_field_group }}</div>
+          <div>{{ form_grupo.preco_maximo_grupo.as_field_group }}</div>
+        </div>
+        {{ form_grupo.ganho_minimo_shopee.as_field_group }}
+        <p class="hub-help">Exclusões e limites valem também para aprovações manuais. O cálculo usa o preço final com o cupom aplicável. Ao exigir comissão, produtos da Shopee sem taxa informada ficam de fora.</p>
+      </fieldset>
+      <fieldset class="hub-stack">
+        <legend>Diversidade e repetição</legend>
+        {{ form_grupo.diversidade_posts.as_field_group }}
+        <div class="form-grid">
+          <div>{{ form_grupo.quarentena_horas.as_field_group }}</div>
+          <div>{{ form_grupo.escopo_quarentena.as_field_group }}</div>
+        </div>
+        <label class="hub-choice">{{ form_grupo.permitir_republicacao_queda }} {{ form_grupo.permitir_republicacao_queda.label }}</label>
+      </fieldset>
+      <fieldset class="hub-stack">
         <legend>Lojas deste grupo</legend>
         <div>
           <label class="hub-choice">{{ form_grupo.aceita_shopee }} Shopee</label>
@@ -142,6 +193,7 @@
           <summary>Opções de publicação</summary>
           <label class="hub-choice">{{ form_grupo.alternar_lojas }} {{ form_grupo.alternar_lojas.label }}</label>
           <label class="hub-choice">{{ form_grupo.enviar_foto }} {{ form_grupo.enviar_foto.label }}</label>
+          <p class="hub-help">Com foto, a ponte local do WhatsApp tenta exibir a imagem e o título na prévia clicável da oferta com destaque. Se a preparação da prévia falhar, a ponte usa a foto com legenda.</p>
         </details>
       </fieldset>
       <button class="btn btn-primary" type="submit">Salvar grupo</button>

@@ -6,6 +6,7 @@ import json
 import os
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
 from django.core.exceptions import ValidationError
@@ -47,7 +48,9 @@ from .servicos import (
 
 def _aplicar_cors_extensao(request: HttpRequest, response: HttpResponse) -> HttpResponse:
     origem = (request.headers.get("Origin") or "").strip()
-    if origem.startswith("chrome-extension://"):
+    if origem.startswith("chrome-extension://") and (
+        not settings.PRODUCAO or (settings.EXTENSAO_ID and origem == f"chrome-extension://{settings.EXTENSAO_ID}")
+    ):
         response["Access-Control-Allow-Origin"] = origem
         response["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
         response["Access-Control-Allow-Headers"] = (
@@ -76,6 +79,12 @@ def _autorizar_api_extensao(request: HttpRequest) -> tuple[bool, str]:
     token_configurado = os.environ.get("ACHADINHOS_EXTENSAO_TOKEN", "").strip()
     token_enviado = _extrair_token_requisicao(request)
 
+    if settings.PRODUCAO:
+        origem = request.headers.get("Origin", "").strip()
+        if not settings.EXTENSAO_ID or (origem and origem != f"chrome-extension://{settings.EXTENSAO_ID}"):
+            return False, "Extensão não autorizada."
+        if not token_configurado or not token_enviado:
+            return False, "Token da extensão obrigatório."
     if token_configurado and token_enviado:
         if hmac.compare_digest(token_enviado.encode("utf-8"), token_configurado.encode("utf-8")):
             return True, ""
@@ -317,12 +326,14 @@ def acao_controle_mobile(request: HttpRequest) -> HttpResponse:
             cfg = ConfiguracaoMotor.obter()
             cfg.pausa_global = not cfg.pausa_global
             cfg.motivo_pausa = "Pausado pelo Controle Mobile" if cfg.pausa_global else ""
-            cfg.save()
+            cfg.save(update_fields=["pausa_global", "motivo_pausa", "atualizado_em"])
             estado_txt = "PAUSADO" if cfg.pausa_global else "RETOMADO"
             messages.success(request, f"Motor global {estado_txt} com sucesso.")
 
         elif acao == "alternar_pausa_canal":
             canal = get_object_or_404(CanalDestino, pk=request.POST.get("canal_id"))
+            if canal.requer_confirmacao_whatsapp:
+                raise ValidationError("Confirme a nova conexão do WhatsApp em Grupos no Hub.")
             canal.pausado = not canal.pausado
             canal.save(update_fields=["pausado"])
             estado_txt = "pausado" if canal.pausado else "retomado"

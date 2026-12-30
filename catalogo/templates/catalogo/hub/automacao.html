@@ -8,6 +8,7 @@
 <div class="hub-workspace management-workspace">
   <section id="lista-buscas" class="hub-card hub-stack">
     <h2 class="hub-card-title">Suas buscas</h2>
+    <p class="hub-help">O motor prepara as ofertas que cabem nos próximos 15 minutos. Considera a fila, os horários e o limite de cada grupo. Grupos que usam o mesmo número compartilham o intervalo de envio.</p>
     {% if cfg_motor.pausa_global or not servico_ativo %}
       <p class="hub-help">A automação geral está parada. Você pode buscar ofertas agora e reativar os envios na <a href="{% url 'hub_dashboard' %}">Visão geral</a>.</p>
     {% endif %}
@@ -22,6 +23,14 @@
           </p>
           <p class="hub-help">{% for grupo in busca.canais_alvo_ativos %}{{ grupo.nome }}{% if not forloop.last %}, {% endif %}{% empty %}Edite a busca para escolher um grupo disponível.{% endfor %}</p>
           <p class="hub-help">{% if not busca.tem_coleta_remota %}Usa as ofertas adicionadas ao Hub{% elif busca.ultima_coleta_remota_em %}Última busca em {{ busca.ultima_coleta_remota_em|date:'d/m, H:i' }}{% else %}Aguardando a primeira busca{% endif %}</p>
+          {% if busca.proximo_passo %}<p class="hub-help">{% if busca.falhas_coleta %}<strong>{{ busca.falhas_coleta }} falha(s) de coleta.</strong> {% endif %}{{ busca.proximo_passo }}</p>{% endif %}
+          {% if busca.coletar_shopee_automaticamente %}<p class="hub-help">Ordenação · {{ busca.get_ordenacao_shopee_display }}</p>{% endif %}
+          {% if busca.categoria_shopee_id %}<p class="hub-help">Categoria Shopee {{ busca.categoria_shopee_id }}</p>{% endif %}
+          {% if busca.ignorados %}
+            <details><summary>Última busca · {{ busca.ignorados|length }} ocorrências</summary>
+              <ul>{% for motivo in busca.ignorados %}<li>{{ motivo }}</li>{% endfor %}</ul>
+            </details>
+          {% endif %}
           {% if busca.coleta_solicitada_em %}<p class="hub-help">Nova busca solicitada em {{ busca.coleta_solicitada_em|date:'d/m, H:i' }}</p>{% endif %}
           <div class="hub-actions">
             <a class="btn btn-sm" href="{% url 'hub_editar_busca' busca.pk %}#configurar-buscas">Editar</a>
@@ -87,6 +96,12 @@
       <p class="hub-help" id="busca-amazon" hidden>Esta busca usa as ofertas da Amazon que você adicionou ao Hub.</p>
       {{ form_busca.termo.as_field_group }}
       <div id="busca-categoria">{{ form_busca.categoria_radar.as_field_group }}</div>
+      <div id="busca-shopee">
+        {{ form_busca.categoria_shopee_id.as_field_group }}
+        {{ form_busca.desconto_minimo_percentual.as_field_group }}
+        {{ form_busca.avaliacao_minima.as_field_group }}
+        {{ form_busca.vendas_minimas.as_field_group }}
+      </div>
       {{ form_busca.preco_maximo.as_field_group }}
       <details{% if form_busca.comissao_minima_percentual.errors or form_busca.intervalo_coleta_minutos.errors or form_busca.ordenacao_shopee.errors %} open{% endif %}>
         <summary>Mais filtros</summary>

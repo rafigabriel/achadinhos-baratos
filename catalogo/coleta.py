@@ -16,7 +16,10 @@ from .conectores.shopee import (
     gerar_link_curto_shopee,
     obter_credenciais_shopee,
 )
-from .models import CanalDestino, ContaAfiliado, ExecucaoColeta, Oferta, OrigemLink, Plataforma
+from .cupons import selecionar_melhor_cupom
+from .models import CanalDestino, ContaAfiliado, Cupom, ExecucaoColeta, Oferta, OrdenacaoColetaShopee, OrigemLink, Plataforma
+from .pontuacao import classificar_shopee
+from .preferencias import restricao_grupo
 from .servicos import registrar_link_afiliado, registrar_observacao
 
 
@@ -196,6 +199,27 @@ def emitir_link_shopee_para_canal(
     return link, criado
 
 
+def filtrar_precos_shopee(lote, teto, instante, considerar_cupom=True):
+    """Aplica o mesmo teto ao garimpo e à prévia sem gravar ofertas provisórias."""
+    cupons = list(Cupom.objects.filter(
+        plataforma=Plataforma.SHOPEE, ativo=True, somente_primeira_compra=False,
+    )) if lote.registros else []
+    aprovados = []
+    for item in lote.registros:
+        oferta = Oferta(plataforma=Plataforma.SHOPEE, anuncio_id=item["anuncio_id"],
+                        vendedor_id=item["vendedor_id"], categoria=item["categoria"], variante=item["variante"])
+        calculo = selecionar_melhor_cupom(oferta, preco_bruto=item["preco"], agora=instante, candidatos=cupons)
+        referencia = calculo.preco_final if considerar_cupom else item["preco"]
+        if teto is not None and referencia > teto:
+            lote.ignorados.append(
+                f"ITEM {oferta.vendedor_id}/{oferta.anuncio_id}: preço considerado R$ {referencia} "
+                f"acima do teto R$ {teto}."
+            )
+            continue
+        aprovados.append((item, calculo))
+    return aprovados
+
+
 def executar_coleta_shopee(
     *,
     coleta_id: str,
@@ -207,6 +231,8 @@ def executar_coleta_shopee(
     max_paginas: int = 1,
     preco_maximo: Decimal | None = None,
     comissao_minima_pct: Decimal | None = None,
+    categoria_shopee_id=None, avaliacao_minima=None, vendas_minimas=None,
+    desconto_minimo_percentual=None, considerar_cupom_no_preco_maximo=False,
     canais_para_link: list[CanalDestino] | None = None,
     etiqueta_busca: str = "",
     simular: bool = False,
@@ -256,7 +282,10 @@ def executar_coleta_shopee(
             try:
                 lote = buscar_ofertas_shopee(
                     observado_em=observado_em, keyword=keyword, categoria_destino=cat_rotulo,
-                    sort_type=sort_type, limite=limite, pagina=pagina, preco_maximo=preco_maximo,
+                    sort_type=OrdenacaoColetaShopee.para_api(sort_type), limite=limite, pagina=pagina,
+                    categoria_shopee_id=categoria_shopee_id,
+                    avaliacao_minima=avaliacao_minima, vendas_minimas=vendas_minimas,
+                    desconto_minimo_percentual=desconto_minimo_percentual,
                     comissao_minima_pct=comissao_minima_pct, app_id=app_id, secret=secret, transporte=transporte,
                 )
             except ErroShopee as erro:
@@ -264,13 +293,23 @@ def executar_coleta_shopee(
                     raise
                 itens_ignorados.append(f"A página {pagina} será consultada na próxima rodada: {erro}")
                 break
+            aprovados = filtrar_precos_shopee(lote, preco_maximo, observado_em, considerar_cupom_no_preco_maximo)
             itens_ignorados.extend(lote.ignorados)
-            for dados in lote.registros:
+            for dados, calculo in aprovados:
                 chave = (dados["anuncio_id"], dados["vendedor_id"], dados["variante"])
-                registros.setdefault(chave, dados)
+                if chave in registros:
+                    itens_ignorados.append(f"ITEM {chave[1]}/{chave[0]}: repetido na página {pagina}.")
+                    continue
+                registros[chave] = (dados, calculo)
             proxima_pagina = pagina + 1 if lote.tem_proxima_pagina else 1
             if not lote.tem_proxima_pagina:
                 break
+
+        if sort_type == OrdenacaoColetaShopee.PONTUACAO:
+            lote_ordenado = classificar_shopee(list(registros.values()), observado_em, sort_type)
+            itens = [dados for dados, _, _ in lote_ordenado]
+        else:
+            itens = [dados for dados, _ in registros.values()]
 
         canais_validos = [
             c for c in (canais_para_link or []) if c.ativo and c.aceita_plataforma(Plataforma.SHOPEE)
@@ -279,7 +318,7 @@ def executar_coleta_shopee(
         # Se não estiver simulando e houver canais pedindo link automático, pré-gera os shortLinks fora do lock do SQLite
         links_pre_gerados: dict[tuple[str, str, int], tuple[str, str]] = {}
         if not simular and canais_validos:
-            for dados in registros.values():
+            for dados in itens:
                 chave_of = (dados["anuncio_id"], dados["vendedor_id"])
                 oferta_exist = Oferta.objects.filter(
                     plataforma=Plataforma.SHOPEE,
@@ -287,7 +326,11 @@ def executar_coleta_shopee(
                     vendedor_id=dados["vendedor_id"],
                     variante=dados["variante"],
                 ).first()
+                calculo = registros[(*chave_of, dados["variante"])][1]
                 for canal in canais_validos:
+                    if restricao_grupo(canal, Plataforma.SHOPEE, dados["titulo"],
+                                       calculo.preco_final, dados["taxa_comissao"]):
+                        continue
                     if oferta_exist and oferta_exist.links_afiliado.filter(canal=canal, ativo=True).exists():
                         continue
                     sub_canal = canal.sub_id_shopee()
@@ -314,13 +357,21 @@ def executar_coleta_shopee(
             novas = 0
             links_criados = 0
             conta_sh = garantir_conta_shopee_ativa() if links_pre_gerados else None
-            ofertas_encontradas = set()
+            ofertas_encontradas = []
 
-            for dados in registros.values():
-                observacao, criada = registrar_observacao(
-                    **{**dados, "observado_em": observado_em}, preservar_categoria_em_duplicata=True,
-                )
-                ofertas_encontradas.add(observacao.oferta_id)
+            for dados in itens:
+                try:
+                    observacao, criada = registrar_observacao(**dados, preservar_categoria_em_duplicata=True)
+                except ValidationError as exc:
+                    itens_ignorados.append(
+                        f"ITEM {dados['vendedor_id']}/{dados['anuncio_id']}: {' '.join(exc.messages)}"
+                    )
+                    continue
+                if not criada:
+                    itens_ignorados.append(
+                        f"ITEM {dados['vendedor_id']}/{dados['anuncio_id']}: observação já registrada por outra busca."
+                    )
+                ofertas_encontradas.append(observacao.oferta_id)
                 if criada:
                     novas += 1
                     if not simular:
@@ -334,22 +385,24 @@ def executar_coleta_shopee(
                             continue
                         curto_url, etiqueta_sub = par
                         if not observacao.oferta.links_afiliado.filter(canal=canal, ativo=True).exists():
-                            _, l_criado = registrar_link_afiliado(
-                                oferta=observacao.oferta,
-                                conta=conta_sh,
-                                canal=canal,
-                                url_original=observacao.oferta.url,
-                                url_afiliado=curto_url,
-                                etiqueta=etiqueta_sub,
-                                origem=OrigemLink.API_OFICIAL,
-                                gerado_em=observado_em,
-                            )
+                            try:
+                                _, l_criado = registrar_link_afiliado(
+                                    oferta=observacao.oferta, conta=conta_sh, canal=canal,
+                                    url_original=observacao.oferta.url, url_afiliado=curto_url,
+                                    etiqueta=etiqueta_sub, origem=OrigemLink.API_OFICIAL, gerado_em=observado_em,
+                                )
+                            except ValidationError as exc:
+                                itens_ignorados.append(
+                                    f"ITEM {dados['vendedor_id']}/{dados['anuncio_id']} "
+                                    f"sem link no canal {canal.pk}: {' '.join(exc.messages)}"
+                                )
+                                continue
                             if l_criado:
                                 links_criados += 1
 
             resultado = ResultadoExecucao(
                 novas=novas,
-                existentes=len(registros) - novas,
+                existentes=len(ofertas_encontradas) - novas,
                 ignorados=itens_ignorados,
                 links_gerados=links_criados,
             )
@@ -357,6 +410,7 @@ def executar_coleta_shopee(
                 transaction.set_rollback(True)
             else:
                 execucao.ofertas_encontradas.set(ofertas_encontradas)
+                execucao.ordem_shopee = ofertas_encontradas
                 execucao.estado = ExecucaoColeta.Estado.CONCLUIDA
                 execucao.concluida_em = timezone.now()
                 execucao.novas = resultado.novas
@@ -367,7 +421,7 @@ def executar_coleta_shopee(
                 execucao.save(
                     update_fields=[
                         "estado", "concluida_em", "novas", "existentes", "ignorados", "erro",
-                        "proxima_pagina_shopee",
+                        "proxima_pagina_shopee", "ordem_shopee",
                     ]
                 )
         return resultado

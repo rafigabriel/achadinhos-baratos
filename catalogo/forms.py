@@ -23,7 +23,7 @@ from .models import (
 from .servicos import (
     PLACEHOLDER_LINK,
     _aplicar_calculo_cupom_em_publicacao,
-    _resolver_gancho_canal,
+    _resolver_copy_canal,
     registrar_observacao,
 )
 
@@ -344,7 +344,9 @@ class PublicacaoCriacaoForm(forms.ModelForm):
                     preco_bruto=obs_atual.preco,
                     categoria_atual=obs_atual.categoria,
                 )
-                gancho = _resolver_gancho_canal(oferta, obs_atual, canal)
+                abertura = _resolver_copy_canal(oferta, obs_atual, canal, permitir_ia=False)
+                gancho, self.instance.titulo_exibicao = abertura
+                self.instance.editorial = abertura.registro
                 self.instance.estado = EstadoPublicacao.EM_REVISAO
                 self.instance.preco_referencia = obs_atual.preco
                 _aplicar_calculo_cupom_em_publicacao(self.instance, calculo)
@@ -357,7 +359,7 @@ class PublicacaoCriacaoForm(forms.ModelForm):
                     canal=canal,
                     analise=analise,
                     calculo_cupom=calculo,
-                    gancho_criativo=gancho,
+                    gancho_criativo=gancho, titulo_exibicao=self.instance.titulo_exibicao,
                     placeholder_link=PLACEHOLDER_LINK,
                 )
                 self.instance.texto_padrao = self.instance.texto_mensagem
@@ -412,18 +414,22 @@ class CanalDestinoForm(forms.ModelForm):
             "limite_diario",
             "intervalo_minimo_segundos",
             "variacao_maxima_segundos",
+            "termos_preferidos", "termos_excluidos", "preco_minimo_grupo", "preco_maximo_grupo",
+            "ganho_minimo_shopee", "diversidade_posts",
             "quarentena_horas",
             "escopo_quarentena",
             "permitir_republicacao_queda",
             "estilo_mensagem",
             "ordem_blocos",
             "enviar_foto",
-            "usar_gancho_ia",
+            "usar_gancho_ia", "limpar_titulo_ia", "nicho_editorial", "tom_editorial",
+            "tamanho_abertura", "emojis_editoriais", "evitar_na_abertura", "limite_ia_diario", "modelo_ia",
         )
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        for campo_opc in ("estilo_mensagem", "ordem_blocos"):
+        for campo_opc in ("estilo_mensagem", "ordem_blocos", "tom_editorial", "tamanho_abertura",
+                          "emojis_editoriais", "limite_ia_diario"):
             if campo_opc in self.fields:
                 self.fields[campo_opc].required = False
         if self.instance and self.instance.dias_ativos:
@@ -445,6 +451,9 @@ class CanalDestinoForm(forms.ModelForm):
 
     def clean(self):
         dados = super().clean()
+        for campo in ("tom_editorial", "tamanho_abertura", "emojis_editoriais", "limite_ia_diario"):
+            if dados.get(campo) in ("", None):
+                dados[campo] = getattr(self.instance, campo)
         selecionados = dados.get("dias_ativos_opcoes") or []
         if selecionados:
             normalizado = ",".join(sorted(set(selecionados), key=int))

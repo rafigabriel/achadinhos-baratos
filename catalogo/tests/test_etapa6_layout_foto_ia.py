@@ -116,7 +116,7 @@ class Etapa6LayoutFotoIATests(TestCase):
             criada_em=self.base_em,
         )
         self.assertIn("Casa e segurança", pub_sem_cupom.texto_mensagem)
-        self.assertIn("Publicidade", pub_sem_cupom.texto_mensagem)
+        self.assertNotIn("Publicidade", pub_sem_cupom.texto_mensagem)
         self.assertIn("Mais segurança pra sua casa", pub_sem_cupom.texto_mensagem)
         self.assertNotIn("De R$", pub_sem_cupom.texto_mensagem)
         self.assertIn("Por R$ 89,90", pub_sem_cupom.texto_mensagem)

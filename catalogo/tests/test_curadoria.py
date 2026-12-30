@@ -125,11 +125,14 @@ class CuradoriaPublicacaoTests(TestCase):
         )
         self.assertTrue(criada)
         self.assertIn("Casa e cozinha\n", pub.texto_mensagem)
-        self.assertTrue(pub.texto_mensagem.startswith("Publicidade"))
         self.assertIn("(inox) — R$ 39,90", pub.texto_mensagem)
         self.assertIn("últimos 30 dias foi de R$ 49,90 (queda de 20%)", pub.texto_mensagem)
         self.assertIn("https://s.shopee.com.br/balanca39", pub.texto_mensagem)
-        self.assertIn("Posso receber comissão", pub.texto_mensagem)
+        self.assertFalse(pub.texto_mensagem.startswith("Publicidade"))
+        self.assertNotIn("Posso receber comissão", pub.texto_mensagem)
+        aviso_antigo = "Publicidade · Link de afiliado. Posso receber comissão pela compra."
+        pub.texto_mensagem = pub.texto_padrao = aviso_antigo + "\n\n" + pub.texto_mensagem
+        self.assertFalse(pub.texto_protegido())
 
     def test_bloqueia_aprovacao_sem_link_ou_sem_elegibilidade(self):
         obs = self.registrar_balanca(elegivel=None)
@@ -156,7 +159,7 @@ class CuradoriaPublicacaoTests(TestCase):
         self.assertEqual(aprovada.estado, EstadoPublicacao.APROVADA)
         self.assertIn("https://s.shopee.com.br/balancaok", aprovada.texto_mensagem)
 
-        texto_editado = aprovada.texto_mensagem.replace("\n\n", "\n\nPara sua cozinha!\n\n", 1)
+        texto_editado = "Para sua cozinha!\n\n" + aprovada.texto_mensagem
         atualizada = aprovar_publicacao(
             aprovada,
             texto_mensagem=texto_editado,
@@ -399,6 +402,10 @@ class CuradoriaPublicacaoTests(TestCase):
         self.assertEqual(repetida.id_mensagem_externa, "7890")
         self.assertEqual(len(chamadas), 1)
 
+        # Ao encerrar uma oferta antiga o aviso anterior não deve voltar ao canal.
+        antigo = "Publicidade · Link de afiliado. Posso receber comissão pela compra."
+        enviada.texto_mensagem = antigo + "\n\n" + enviada.texto_mensagem
+        enviada.save(update_fields=["texto_mensagem"])
         encerrada = encerrar_publicacao(
             enviada,
             motivo="Estoque esgotou na conferência da tarde",
@@ -411,6 +418,8 @@ class CuradoriaPublicacaoTests(TestCase):
         self.assertTrue(encerrada.texto_mensagem.startswith("[OFERTA ENCERRADA]"))
         self.assertEqual(len(chamadas), 2)
         self.assertIn("editMessageText", chamadas[1][0])
+        self.assertNotIn(antigo, chamadas[1][1]["text"])
+        self.assertNotIn("Publicidade", chamadas[1][1]["text"])
 
     def test_confirmar_envio_incerto_marca_publicada_sem_reenviar(self):
         obs = self.registrar_balanca()

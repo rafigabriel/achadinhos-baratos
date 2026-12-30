@@ -1,3 +1,4 @@
+from hashlib import sha256
 import re
 from datetime import time
 from decimal import Decimal
@@ -58,10 +59,16 @@ class EscopoCupom(models.TextChoices):
 
 
 class OrdenacaoColetaShopee(models.IntegerChoices):
+    PONTUACAO = 6, "Maior pontuação"
     RELEVANCIA = 1, "Relevância"
     MAIS_VENDIDOS = 2, "Mais vendidos"
     MENOR_PRECO = 4, "Menor preço"
     MAIOR_COMISSAO = 5, "Maior taxa de comissão"
+
+    @classmethod
+    def para_api(cls, valor):
+        # A pontuação é local. A Shopee fornece o lote inicial de mais vendidos.
+        return cls.MAIS_VENDIDOS if valor == cls.PONTUACAO else valor
 
 
 class EstiloMensagemCanal(models.TextChoices):
@@ -171,6 +178,8 @@ class OfertasQuerySet(models.QuerySet):
                 ("elegivel_atual", "elegivel"),
                 ("taxa_comissao_atual", "taxa_comissao"),
                 ("vendas_atuais", "vendas"),
+                ("avaliacao_atual", "avaliacao"),
+                ("oferta_ate_atual", "oferta_ate"),
                 ("ultima_coleta", "observado_em"),
             )
         }
@@ -259,6 +268,8 @@ class ExecucaoColeta(models.Model):
     ignorados = models.JSONField("motivos de descarte", default=list, blank=True)
     erro = models.TextField("última falha", blank=True)
     ofertas_encontradas = models.ManyToManyField(Oferta, blank=True, related_name="coletas_com_oferta")
+    ordem_shopee = models.JSONField(default=list, blank=True, editable=False)
+    recusas_fila = models.JSONField(default=dict, blank=True, editable=False)
     proxima_pagina_shopee = models.PositiveIntegerField(default=1, db_default=1, editable=False)
 
     class Meta:
@@ -299,6 +310,13 @@ class Observacao(models.Model):
         blank=True,
         validators=[MaxValueValidator(99)],
     )
+    # Disponibilidade do anúncio e saldo físico são evidências distintas.
+    preco_minimo_shopee = models.BooleanField(default=False)
+    preco_maximo_shopee = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    estoque_confirmado = models.BooleanField(null=True, blank=True)
+    avaliacao = models.DecimalField("avaliação", max_digits=3, decimal_places=2, null=True, blank=True,
+                                    validators=[MinValueValidator(0), MaxValueValidator(5)])
+    oferta_ate = models.DateTimeField("fim da oferta", null=True, blank=True)
     disponivel = models.BooleanField("disponível")
     titulo = models.CharField("título observado", max_length=300)
     categoria = models.CharField("categoria observada", max_length=160)
@@ -369,6 +387,8 @@ class ContaAfiliado(models.Model):
 
 
 class CanalDestino(models.Model):
+    recusas_envio = models.PositiveIntegerField(default=0, editable=False)
+    retomar_envio_em = models.DateTimeField(null=True, blank=True, editable=False)
     nome = models.CharField(max_length=160, unique=True)
     tipo = models.CharField(max_length=20, choices=TipoCanal.choices)
     identificador_externo = models.CharField(
@@ -439,6 +459,24 @@ class CanalDestino(models.Model):
         default=20,
         validators=[MaxValueValidator(3600)],
     )
+    termos_preferidos = models.CharField("Priorizar no título", max_length=500, blank=True)
+    termos_excluidos = models.CharField("Excluir do título", max_length=500, blank=True)
+    preco_minimo_grupo = models.DecimalField(
+        "Preço mínimo (R$)", max_digits=12, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    preco_maximo_grupo = models.DecimalField(
+        "Preço máximo (R$)", max_digits=12, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    ganho_minimo_shopee = models.DecimalField(
+        "Comissão estimada mínima por venda na Shopee (R$)", max_digits=12, decimal_places=2,
+        null=True, blank=True, validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    diversidade_posts = models.PositiveSmallIntegerField(
+        "Posts recentes a comparar", default=0, validators=[MaxValueValidator(10)],
+        help_text="Use de 1 a 10 para intercalar produtos semelhantes. Zero desativa a comparação.",
+    )
     quarentena_horas = models.PositiveSmallIntegerField(
         "janela sem repetir oferta (horas)",
         default=72,
@@ -488,6 +526,28 @@ class CanalDestino(models.Model):
         blank=True,
         editable=False,
     )
+    nicho_editorial = models.CharField("Público ou nicho", max_length=80, blank=True)
+    tom_editorial = models.CharField(
+        "Tom da abertura", max_length=12, default="natural",
+        choices=[("natural", "Conversa natural"), ("direto", "Direto"), ("animado", "Animado")],
+    )
+    tamanho_abertura = models.PositiveSmallIntegerField(
+        "Tamanho da abertura", default=85, choices=[(55, "Curta · até 55 caracteres"),
+        (85, "Média · até 85 caracteres"), (110, "Longa · até 110 caracteres")],
+    )
+    emojis_editoriais = models.CharField(
+        "Emojis na mensagem", max_length=12, default="padrao",
+        choices=[("padrao", "Conforme o estilo"), ("discreto", "Só na abertura"), ("sem", "Sem emojis")],
+    )
+    evitar_na_abertura = models.CharField("Termos a evitar na abertura", max_length=300, blank=True)
+    limite_ia_diario = models.PositiveSmallIntegerField(
+        "Máximo de consultas à IA por dia", default=20, validators=[MaxValueValidator(1000)],
+    )
+    modelo_ia = models.CharField(
+        "Modelo do Gemini", max_length=60, blank=True,
+        choices=[("", "Padrão da instalação"), ("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+                 ("gemini-3.1-flash-lite", "Gemini 3.1 Flash-Lite")],
+    )
     usar_gancho_ia = models.BooleanField(
         "gerar gancho criativo com IA (com fallback automático)",
         default=False,
@@ -498,11 +558,20 @@ class CanalDestino(models.Model):
         default=True,
         help_text="Remove excesso de palavras-chave repetidas preservando medidas, kit, voltagem e modelo.",
     )
+    vinculo_whatsapp = models.CharField(max_length=64, blank=True, editable=False, default="")
     envio_automatico_whatsapp = models.BooleanField(
-        "disparo automático via WhatsApp Bridge",
+        "disparo automático pelo provedor de WhatsApp",
         default=False,
         help_text="Quando ativo em canais de WhatsApp com grupo/canal vinculado, o motor publica automaticamente com foto e reserva durável.",
     )
+
+    @property
+    def requer_confirmacao_whatsapp(self):
+        if self.tipo != TipoCanal.WHATSAPP or not self.envio_automatico_whatsapp:
+            return False
+        from .whatsapp import identidade_provedor
+
+        return self.vinculo_whatsapp != identidade_provedor()
 
     class Meta:
         verbose_name = "canal de destino"
@@ -607,6 +676,15 @@ class CanalDestino(models.Model):
                 setattr(self, campo, valor.strip())
 
         erros = {}
+        from .preferencias import termos
+
+        if self.preco_minimo_grupo and self.preco_maximo_grupo and self.preco_maximo_grupo < self.preco_minimo_grupo:
+            erros["preco_maximo_grupo"] = "O máximo deve ser igual ou superior ao mínimo."
+        if set(termos(self.termos_preferidos)) & set(termos(self.termos_excluidos)):
+            erros["termos_excluidos"] = "Retire os termos que também estão na lista de prioridades."
+        for campo in ("termos_preferidos", "termos_excluidos"):
+            if getattr(self, campo) and not termos(getattr(self, campo)):
+                erros[campo] = "Informe palavras ou expressões separadas por vírgula."
         if not self.nome:
             erros["nome"] = "Informe um nome válido para o canal."
         if self.excluido_em is not None and (self.ativo or not self.pausado):
@@ -960,6 +1038,19 @@ class BuscaSalva(models.Model):
     nome = models.CharField(max_length=160, unique=True)
     plataforma = models.CharField(max_length=20, choices=Plataforma.choices, blank=True)
     categoria = models.CharField(max_length=160, blank=True)
+    categoria_shopee_id = models.PositiveIntegerField(
+        "ID da categoria Shopee", null=True, blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(2147483647)],
+        help_text="Opcional. Use o número da categoria oficial, inclusive para buscar sem palavra-chave.",
+    )
+    avaliacao_minima = models.DecimalField(
+        "Avaliação mínima (até 5)", max_digits=3, decimal_places=2, null=True, blank=True,
+        validators=[MinValueValidator(Decimal("0.01")), MaxValueValidator(5)],
+    )
+    vendas_minimas = models.PositiveIntegerField("Vendas mínimas", null=True, blank=True, validators=[MinValueValidator(1)])
+    desconto_minimo_percentual = models.PositiveSmallIntegerField(
+        "Desconto mínimo na loja (%)", null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(99)],
+    )
     categoria_radar = models.CharField(max_length=24, blank=True)
     modo_revisao = models.BooleanField(default=True, help_text="Preserva a preferência ao pausar a busca.")
     excluida_em = models.DateTimeField(null=True, blank=True, editable=False)
@@ -1014,7 +1105,7 @@ class BuscaSalva(models.Model):
     ordenacao_shopee = models.PositiveSmallIntegerField(
         "critério de garimpo na Shopee",
         choices=OrdenacaoColetaShopee.choices,
-        default=OrdenacaoColetaShopee.MAIS_VENDIDOS,
+        default=OrdenacaoColetaShopee.PONTUACAO,
     )
     comissao_minima_percentual = models.DecimalField(
         "comissão mínima (%)",
@@ -1030,6 +1121,8 @@ class BuscaSalva(models.Model):
         default=60,
         validators=[MinValueValidator(5), MaxValueValidator(1440)],
     )
+    falhas_coleta = models.PositiveIntegerField(default=0, editable=False)
+    retomar_coleta_em = models.DateTimeField(null=True, blank=True, editable=False)
     ultima_coleta_remota_em = models.DateTimeField(
         "última coleta automática em",
         null=True,
@@ -1046,8 +1139,9 @@ class BuscaSalva(models.Model):
         if self.canal_destino_id and self.canal_destino and self.canal_destino.ativo:
             mapa[self.canal_destino.pk] = self.canal_destino
         if self.pk:
-            for extra in self.canais_extras.filter(ativo=True).order_by("pk"):
-                mapa[extra.pk] = extra
+            for extra in self.canais_extras.all():
+                if extra.ativo:
+                    mapa[extra.pk] = extra
         return [mapa[k] for k in sorted(mapa)]
 
     def clean(self):
@@ -1079,8 +1173,31 @@ class BuscaSalva(models.Model):
             self.plataforma == Plataforma.MERCADO_LIVRE and bool(self.categoria_radar)
         )
 
-    def resultados(self, *, agora=None, revalidar=None, preco_final=None):
-        """Na reserva, avalie somente o item da fila e seu cupom efetivo."""
+    @property
+    def consulta_shopee(self):
+        consulta = [self.termo, self.categoria]
+        if self.categoria_shopee_id:
+            consulta.append(self.categoria_shopee_id)
+        return consulta
+
+    def filtros_shopee(self):
+        return dict(
+            categoria_shopee_id=self.categoria_shopee_id, vendas_minimas=self.vendas_minimas,
+            avaliacao_minima=self.avaliacao_minima, desconto_minimo_percentual=self.desconto_minimo_percentual,
+            comissao_minima_pct=self.comissao_minima_percentual,
+        )
+
+    def preserva_descoberta(self, publicacao):
+        # Uma nova página não invalida a consulta que encontrou o item.
+        return (
+            publicacao is not None and self.coletar_shopee_automaticamente
+            and publicacao.oferta.plataforma == Plataforma.SHOPEE
+            and publicacao.busca_origem_id == self.pk
+            and publicacao.consulta_shopee == self.consulta_shopee
+        )
+
+    def filtrar_catalogo(self, instante, *, descoberta_valida, ordenar=False):
+        """Filtros comuns à seleção e à conferência. O preço com cupom depende de cada publicação."""
         if self.excluida_em is not None:
             return Oferta.objects.none()
         criterios = {"ultima_coleta__isnull": False}
@@ -1089,6 +1206,9 @@ class BuscaSalva(models.Model):
             ("posicao_atual__lte", self.posicao_maxima),
             ("subida__gte", self.subida_minima),
             ("taxa_comissao_atual__gte", self.comissao_minima_percentual),
+            ("avaliacao_atual__gte", self.avaliacao_minima),
+            ("vendas_atuais__gte", self.vendas_minimas),
+            ("desconto_loja_atual__gte", self.desconto_minimo_percentual),
         ):
             if valor is not None and valor != "":
                 criterios[consulta] = valor
@@ -1097,28 +1217,18 @@ class BuscaSalva(models.Model):
         if self.apenas_elegiveis:
             criterios["elegivel_atual"] = True
 
-        qs = (
-            Oferta.objects.com_ultima_observacao()
-            .com_status_link(self.canal_destino)
-            .filter(**criterios)
-            .order_by("preco_atual", "pk")
-        )
-        if revalidar is not None:
-            qs = qs.filter(pk=revalidar.oferta_id)
+        qs = Oferta.objects.com_ultima_observacao().filter(**criterios)
+        if ordenar:
+            qs = qs.com_status_link(self.canal_destino).order_by("preco_atual", "pk")
+        qs = qs.filter(models.Q(oferta_ate_atual__isnull=True) | models.Q(oferta_ate_atual__gt=instante))
         filtros_locais = models.Q()
         categoria = self.categoria or self.categoria_radar
         if categoria:
             filtros_locais &= models.Q(categoria__iexact=categoria)
         if self.termo:
             filtros_locais &= models.Q(titulo__icontains=self.termo)
-        # A página atual serve para descobrir ofertas. A fila preserva a consulta
-        # que encontrou o item, inclusive quando o termo não está no título.
-        descoberta_valida = (
-            revalidar is not None and self.coletar_shopee_automaticamente
-            and revalidar.oferta.plataforma == Plataforma.SHOPEE
-            and revalidar.busca_origem_id == self.pk
-            and revalidar.consulta_shopee == [self.termo, self.categoria]
-        )
+        if not descoberta_valida and self.coletar_shopee_automaticamente and not self.ultima_coleta_remota_em:
+            qs = qs.exclude(plataforma=Plataforma.SHOPEE)
         if not descoberta_valida and self.coletar_shopee_automaticamente and self.ultima_coleta_remota_em:
             instante_coleta = self.ultima_coleta_remota_em
             coletas = ExecucaoColeta.objects.filter(
@@ -1135,19 +1245,32 @@ class BuscaSalva(models.Model):
             )
             # A pesquisa da Shopee também usa categoria e relevância, além do título.
             qs = qs.filter(encontrados | (~models.Q(plataforma=Plataforma.SHOPEE) & filtros_locais))
+            ordem = coletas.values_list("ordem_shopee", flat=True).first() if ordenar else []
+            if ordem:
+                qs = qs.order_by(Case(*[When(pk=pk, then=idx) for idx, pk in enumerate(ordem)],
+                                      default=len(ordem), output_field=IntegerField()), "pk")
         elif not descoberta_valida:
             qs = qs.filter(filtros_locais)
-        if self.preco_maximo is None:
+        if self.preco_maximo is not None and not self.considerar_cupom_no_preco_maximo:
+            qs = qs.filter(preco_atual__lte=self.preco_maximo)
+        return qs
+
+    def resultados(self, *, agora=None, revalidar=None, preco_final=None):
+        """Na reserva, avalie somente o item da fila e seu cupom efetivo."""
+        instante = agora or timezone.now()
+        qs = self.filtrar_catalogo(
+            instante, descoberta_valida=self.preserva_descoberta(revalidar), ordenar=revalidar is None,
+        )
+        if revalidar is not None:
+            qs = qs.filter(pk=revalidar.oferta_id)
+        if self.preco_maximo is None or not self.considerar_cupom_no_preco_maximo:
             return qs
-        if not self.considerar_cupom_no_preco_maximo:
-            return qs.filter(preco_atual__lte=self.preco_maximo)
 
         if revalidar is not None and preco_final is not None:
             return qs if preco_final <= self.preco_maximo else qs.none()
 
-        instante = agora or timezone.now()
-        existe_cupom_ativo = Cupom.objects.filter(ativo=True).exists()
-        if not existe_cupom_ativo:
+        cupons = list(Cupom.objects.filter(ativo=True, somente_primeira_compra=False))
+        if not cupons:
             return qs.filter(preco_atual__lte=self.preco_maximo)
 
         from .cupons import selecionar_melhor_cupom
@@ -1163,17 +1286,35 @@ class BuscaSalva(models.Model):
                 candidata,
                 preco_bruto=candidata.preco_atual,
                 categoria_atual=candidata.categoria,
-                agora=instante,
+                agora=instante, candidatos=cupons,
             )
             if calculo.aplicavel and calculo.preco_final <= self.preco_maximo:
                 ids_aprovados.append(candidata.pk)
 
         if not ids_aprovados:
             return qs.none()
-        return qs.filter(pk__in=ids_aprovados).order_by("preco_atual", "pk")
+        return qs.filter(pk__in=ids_aprovados)
 
     def __str__(self):
         return self.nome
+
+
+class ConsumoIA(models.Model):
+    canal = models.ForeignKey(CanalDestino, on_delete=models.CASCADE, related_name="consumo_ia")
+    dia = models.DateField()
+    chamadas = models.PositiveIntegerField(default=0)
+    aceitas = models.PositiveIntegerField(default=0)
+    tokens = models.PositiveBigIntegerField(default=0)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["canal", "dia"], name="consumo_ia_grupo_dia")]
+
+
+class ModoEntregaPublicacao(models.TextChoices):
+    CARTAO = "cartao", "Cartão clicável"
+    FOTO = "foto", "Foto com legenda"
+    TEXTO = "texto", "Texto"
+    MANUAL = "manual", "Manual"
 
 
 class Publicacao(models.Model):
@@ -1265,9 +1406,18 @@ class Publicacao(models.Model):
         help_text="Registre por que descartou ou encerrou a oferta para refinar os filtros.",
     )
     texto_mensagem = models.TextField("mensagem preparada", blank=True)
+    editorial = models.JSONField("origem da abertura", default=dict, blank=True, editable=False)
     gancho_criativo = models.CharField("gancho de abertura", max_length=180, blank=True)
     titulo_exibicao = models.CharField("título limpo exibido", max_length=300, blank=True)
     enviada_com_foto = models.BooleanField("enviada com foto (sendPhoto)", default=False)
+    modo_entrega = models.CharField(
+        "modo efetivo de entrega",
+        max_length=16,
+        choices=ModoEntregaPublicacao.choices,
+        blank=True,
+        default="",
+        editable=False,
+    )
     id_mensagem_externa = models.CharField(
         "ID da mensagem no canal",
         max_length=160,
@@ -1296,6 +1446,9 @@ class Publicacao(models.Model):
         verbose_name = "publicação"
         verbose_name_plural = "publicações"
         ordering = ["-criada_em", "-pk"]
+        indexes = [
+            models.Index(fields=["estado", "-publicada_em", "-id"], name="fila_estado_publicada_idx"),
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["oferta", "canal"],
@@ -1329,22 +1482,37 @@ class Publicacao(models.Model):
 
     @property
     def destino_atual(self):
+        if self.canal.tipo == TipoCanal.WHATSAPP and self.canal.envio_automatico_whatsapp:
+            from .whatsapp import identidade_provedor
+
+            provedor = identidade_provedor()
+            if provedor:
+                chave = f"{provedor}:{self.canal.identificador_externo}"
+                return f"whatsapp:{sha256(chave.encode()).hexdigest()}"
         return f"{self.canal.tipo}:{self.canal.identificador_externo}"
+
+    @property
+    def resumo_editorial(self):
+        from .editorial import resumo_editorial
+        return resumo_editorial(self.editorial)
 
     def dados_produto(self, observacao):
         oferta = self.oferta
         return [
             oferta.plataforma, oferta.vendedor_id, oferta.anuncio_id, oferta.variante,
             oferta.titulo, observacao.titulo, str(observacao.preco_original or ""),
+            *(["priceMin", str(observacao.preco_maximo_shopee or "")] if observacao.preco_minimo_shopee else []),
         ]
 
     def texto_protegido(self):
         """Somente uma abertura editorial pode ser acrescentada ao corpo do servidor."""
-        from .curadoria import aviso_publicitario
+        from .curadoria import AVISO_ANTERIOR, prefixo_mensagem
 
-        aviso = aviso_publicitario(self.oferta.plataforma) + "\n\n"
+        aviso = prefixo_mensagem(self.oferta.plataforma)
         padrao = self.texto_padrao.replace("\r\n", "\n")
         texto = self.texto_mensagem.replace("\r\n", "\n")
+        if not padrao.strip() or AVISO_ANTERIOR in texto or (not aviso and padrao.startswith("Publicidade\n\n")):
+            return False
         if not padrao.startswith(aviso) or not texto.startswith(aviso):
             return False
         if self.link_afiliado_id:
@@ -1449,6 +1617,8 @@ class ConfiguracaoMotor(models.Model):
     )
     motivo_pausa = models.CharField("motivo da pausa global", max_length=240, blank=True)
     atualizado_em = models.DateTimeField("atualizado em", auto_now=True)
+    falhas_motor = models.PositiveIntegerField(default=0, editable=False)
+    retomar_motor_em = models.DateTimeField(null=True, blank=True, editable=False)
     servico_visto_em = models.DateTimeField(null=True, blank=True, editable=False)
     servico_id = models.CharField(max_length=32, blank=True, editable=False)
 
@@ -1500,6 +1670,10 @@ class ExecucaoMotor(models.Model):
     retidas = models.PositiveIntegerField("retidas na fila", default=0)
     devolvidas_revisao = models.PositiveIntegerField("bloqueadas / devolvidas à revisão", default=0)
     erros = models.PositiveIntegerField("falhas no envio", default=0)
+    coletas = models.PositiveIntegerField(default=0, editable=False)
+    falhas_coleta = models.PositiveIntegerField(default=0, editable=False)
+    ciclos = models.PositiveIntegerField(default=1, editable=False)
+    continuo = models.BooleanField(default=False, editable=False)
     decisoes = models.JSONField("detalhamento por publicação", default=list, blank=True)
     resumo_erro = models.TextField("detalhe de falha", blank=True)
 
@@ -1513,3 +1687,89 @@ class ExecucaoMotor(models.Model):
             f"{self.get_modo_display()} em {timezone.localtime(self.instante_referencia):%d/%m/%Y %H:%M} "
             f"({self.get_estado_display()})"
         )
+
+
+class Instalacao(models.Model):
+    """Um único cliente por banco em produção."""
+    id = models.PositiveSmallIntegerField(primary_key=True, default=1, editable=False)
+    cliente = models.CharField(max_length=31)
+    dominio = models.CharField(max_length=253)
+    criada_em = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [models.CheckConstraint(condition=models.Q(id=1), name="instalacao_unica")]
+
+
+class JanelaLogin(models.Model):
+    chave = models.CharField(max_length=64, primary_key=True)
+    expira_em = models.DateTimeField(db_index=True)
+    tentativas = models.PositiveIntegerField(default=0)
+
+
+class StatusConversaoShopee(models.TextChoices):
+    PENDENTE = "pendente", "Pendente"
+    APROVADA = "aprovada", "Aprovada"
+    CANCELADA = "cancelada", "Cancelada"
+    OUTRO = "outro", "Outro"
+
+
+class ConversaoShopee(models.Model):
+    """Registro idempotente de conversões da Shopee Affiliate Open API conciliadas por Sub_id."""
+
+    conversion_id = models.CharField("ID da conversão Shopee", max_length=64, unique=True)
+    status_bruto = models.CharField("status na Shopee", max_length=40, blank=True)
+    status = models.CharField(
+        "status normalizado",
+        max_length=16,
+        choices=StatusConversaoShopee.choices,
+        default=StatusConversaoShopee.PENDENTE,
+    )
+    canal = models.ForeignKey(
+        CanalDestino,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="conversoes_shopee",
+        verbose_name="grupo atribuído",
+    )
+    sub_id_principal = models.CharField("Sub_id principal", max_length=60, blank=True)
+    sub_ids = models.JSONField("Sub_ids recebidos", default=list, blank=True)
+    utm_content = models.CharField("utmContent bruto", max_length=300, blank=True)
+    comissao_total = models.DecimalField(
+        "comissão total (R$)",
+        max_digits=12,
+        decimal_places=4,
+        default=Decimal("0.0000"),
+    )
+    comissao_liquida = models.DecimalField(
+        "comissão líquida (R$)",
+        max_digits=12,
+        decimal_places=4,
+        null=True,
+        blank=True,
+    )
+    valor_pedido = models.DecimalField(
+        "valor do pedido (R$)",
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+    )
+    quantidade_itens = models.PositiveIntegerField("itens no pedido", default=0)
+    resumo_item = models.CharField("primeiro item do pedido", max_length=300, blank=True)
+    clicado_em = models.DateTimeField("clique em", null=True, blank=True)
+    comprado_em = models.DateTimeField("compra em", null=True, blank=True)
+    sincronizado_em = models.DateTimeField("sincronizado em", default=timezone.now)
+
+    class Meta:
+        verbose_name = "conversão Shopee"
+        verbose_name_plural = "conversões Shopee"
+        ordering = ["-comprado_em", "-pk"]
+        indexes = [
+            models.Index(fields=["-comprado_em", "status"], name="conv_shopee_compra_status_idx"),
+            models.Index(fields=["canal", "-comprado_em"], name="conv_shopee_canal_compra_idx"),
+        ]
+
+    def __str__(self):
+        destino = self.canal.nome if self.canal_id else "Sem atribuição"
+        return f"{self.conversion_id} · {destino} · R$ {self.comissao_total:.2f}"

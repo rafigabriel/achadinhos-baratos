@@ -417,7 +417,9 @@
               <input type="hidden" name="acao" value="alternar_pausa_canal">
               <input type="hidden" name="canal_id" value="{{ item.obj.pk }}">
               <input type="hidden" name="aba" value="{{ aba }}">
-              {% if item.obj.pausado %}
+              {% if item.obj.requer_confirmacao_whatsapp %}
+                <a class="btn btn-sm" href="{% url 'hub_canais' %}">Confirmar no Hub</a>
+              {% elif item.obj.pausado %}
                 <button type="submit" class="btn btn-sm btn-green">▶ Retomar</button>
               {% else %}
                 <button type="submit" class="btn btn-sm">⏸ Pausar</button>

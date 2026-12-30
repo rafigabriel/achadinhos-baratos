@@ -39,6 +39,7 @@
   </form>
 </div>
 
+{% include 'catalogo/hub/paginacao.html' %}
 {% for item in itens_fila %}
   {% with pub=item.pub diag=item.diag %}
   <article class="hub-card" style="margin-bottom:16px;">
@@ -59,10 +60,18 @@
                 <span class="badge badge-ok">{{ pub.codigo_cupom_aplicado }}</span>
               {% endif %}
               <span class="badge badge-ia">{{ pub.canal.get_estilo_mensagem_display }}</span>
+              {% if pub.modo_entrega %}
+                <span class="badge">{{ pub.get_modo_entrega_display }}</span>
+              {% endif %}
             </div>
+            <p class="hub-help">{{ pub.resumo_editorial }}{% if pub.texto_padrao and pub.texto_padrao != pub.texto_mensagem %} · Com complemento manual{% endif %}</p>
             <h3 style="margin:0 0 6px;font-size:1rem;font-weight:700;">{{ pub.titulo_exibicao|default:pub.oferta.titulo }}</h3>
             <div style="font-size:0.86rem;color:var(--text-muted);">
-              {% if item.preco_de %}
+              {% if item.obs.preco_minimo_shopee %}
+                A partir de <strong>R$ {{ pub.preco_efetivo }}</strong>
+                {% if pub.cupom_id %} com cupom{% endif %}
+                {% if not item.obs.estoque_confirmado %} · Estoque não confirmado{% endif %}
+              {% elif item.preco_de %}
                 De <s>R$ {{ item.preco_de }}</s> por <strong style="color:var(--ok);font-size:1rem;">R$ {{ pub.preco_efetivo }}</strong>
               {% else %}
                 <strong style="color:var(--ok);font-size:1rem;">R$ {{ pub.preco_efetivo }}</strong>
@@ -74,6 +83,16 @@
           </div>
         </div>
 
+        {% if item.motivo_grupo %}<p class="hub-help">{{ item.motivo_grupo }}</p>{% endif %}
+        {% if item.nota %}
+          <details class="hub-help">
+            <summary>Pontuação atual <strong>{{ item.nota.total }}/100</strong> · Ver critérios</summary>
+            <ul>{% for motivo in item.nota.motivos %}<li>{{ motivo }}</li>{% endfor %}</ul>
+          </details>
+        {% endif %}
+        {% if pub.estado == "em_revisao" and pub.motivo_decisao %}
+          <p class="hub-help">{{ pub.motivo_decisao }}</p>
+        {% endif %}
         {% if diag and diag.bloqueios %}
           <div class="hub-alert warning" style="margin-top:12px;margin-bottom:0;padding:10px 12px;font-size:0.81rem;">
             <strong>Pendências antes do envio:</strong>
@@ -93,8 +112,10 @@
               type="button"
               class="btn btn-sm btn-ia"
               data-pub-id="{{ pub.pk }}"
+              data-loja="{{ pub.oferta.plataforma }}"
               data-titulo="{{ pub.oferta.titulo }}"
               data-canal="{{ pub.canal.nome }}"
+              data-editorial="{{ pub.resumo_editorial }}"
               data-estilo="{{ pub.estilo_publicacao|default:pub.canal.estilo_mensagem }}"
               data-cupom="{% if pub.modo_cupom == 'nenhum' %}nenhum{% elif pub.modo_cupom == 'especifico' %}{{ pub.cupom_id }}{% endif %}"
               data-versao="{{ item.versao_estudio }}"
@@ -145,6 +166,7 @@
                 <button type="submit" class="btn btn-sm btn-primary">Enviar agora</button>
               </form>
             {% else %}
+              <button type="button" class="btn btn-sm btn-primary" onclick="copiarTextoCard({{ pub.pk }}, true)">Compartilhar</button>
               <button type="button" class="btn btn-sm btn-wa" onclick="copiarTextoCard({{ pub.pk }})">Copiar para WhatsApp</button>
               <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
                 {% csrf_token %}
@@ -153,6 +175,13 @@
                 <input type="hidden" name="next" value="{{ request.get_full_path }}">
                 <button type="submit" class="btn btn-sm btn-ok">Marcar como Enviada</button>
               </form>
+              <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
+                {% csrf_token %}
+                <input type="hidden" name="acao" value="duvida_manual">
+                <input type="hidden" name="pub_id" value="{{ pub.pk }}">
+                <button type="submit" class="btn btn-sm">Não sei se chegou</button>
+              </form>
+              <p class="hub-help">Compartilhe o texto com o link e confira o grupo antes de confirmar o envio.</p>
             {% endif %}
             <form method="post" action="{% url 'hub_acao_post' %}" style="margin:0;">
               {% csrf_token %}
@@ -209,6 +238,8 @@
   </div>
 {% endfor %}
 
+{% if pagina.has_other_pages %}{% include 'catalogo/hub/paginacao.html' %}{% endif %}
+
 <!-- Modal Estúdio de Copy IA + Preview WhatsApp Completo -->
 <dialog class="hub-modal" id="modal-estudio-copy" aria-labelledby="est-titulo">
     <div class="hub-card-header">
@@ -258,11 +289,12 @@
         </div>
 
         <div class="field">
+          <p class="hub-help" id="est-editorial" role="status"></p>
           <label for="est-abertura">Abertura opcional</label>
           <input type="text" id="est-abertura" maxlength="120" oninput="atualizarBolhaEstudio()" placeholder="Uma frase sem preços, cupons ou links">
           <label for="est-textarea">Mensagem gerada</label>
           <textarea id="est-textarea" rows="9" readonly></textarea>
-          <p class="hub-help">Preço, produto, aviso e link são protegidos. “Sugerir outro texto” aplica o estilo e o cupom na prévia e pode consultar o Gemini. Salve para manter as alterações.</p>
+          <p class="hub-help">Preço, produto e link são protegidos. “Sugerir outro texto” aplica o estilo e o cupom na prévia e só consulta o Gemini se o grupo permitir. Salve para manter as alterações.</p>
         </div>
 
         <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
@@ -313,14 +345,27 @@
     el.innerHTML = HubUI.formatarMarkdownWhatsApp(el.getAttribute("data-raw") || el.textContent);
   });
 
-  async function copiarTextoCard(pubId) {
+  async function copiarTextoCard(pubId, compartilhar = false) {
     const el = document.getElementById(`preview-card-${pubId}`);
     if (!el) return;
     try {
       const url = "{% url 'hub_api_salvar_texto_pub' 999999 %}".replace("999999", pubId);
       const res = await HubUI.postJson(url, {acao: "copiar", texto_mensagem: el.dataset.raw});
+      if (compartilhar && navigator.share) {
+        try {
+          await navigator.share({text: res.texto_mensagem});
+          HubUI.toast("Confira o grupo antes de marcar a mensagem como enviada.");
+          return;
+        } catch (erro) {
+          if (erro.name === "AbortError") return;
+        }
+      }
+      if (!navigator.clipboard) {
+        window.prompt("Copie a mensagem para compartilhar no grupo", res.texto_mensagem);
+        return;
+      }
       await navigator.clipboard.writeText(res.texto_mensagem);
-      HubUI.toast("Mensagem copiada para a área de transferência!");
+      HubUI.toast("Mensagem copiada. Cole no grupo e confira o envio.");
     } catch (err) {
       HubUI.toast(err.message, "erro");
     }
@@ -328,6 +373,7 @@
 
   function abrirEstudioCopy(btn) {
     pubEstudioId = btn.dataset.pubId;
+    document.getElementById("est-editorial").textContent = btn.dataset.editorial;
     document.getElementById("est-subtitulo").textContent = `${btn.dataset.canal} · ${btn.dataset.titulo}`;
     document.getElementById("est-wa-canal").textContent = btn.dataset.canal;
     document.getElementById("est-estilo").value = btn.dataset.estilo || "vitrine_desconto";
@@ -346,7 +392,10 @@
       cupom.add(aviso);
     }
     document.getElementById("est-salvar-estilo").checked = false;
-    document.getElementById("est-abertura").value = padrao && textoBase !== padrao ? textoBase.split("\n\n")[1] || "" : "";
+    const campoAbertura = document.getElementById("est-abertura");
+    campoAbertura.dataset.depoisDoAviso = String(btn.dataset.loja === "amazon");
+    const indice = btn.dataset.loja === "amazon" ? 1 : 0;
+    campoAbertura.value = padrao && textoBase !== padrao ? textoBase.split("\n\n")[indice] || "" : "";
     document.getElementById("est-textarea").value = padrao || textoBase;
     opcoesBase = padrao && cupom.value !== "indisponivel" ? opcoesEstudio() : "";
 
@@ -370,7 +419,11 @@
   function mensagemEstudio() {
     const abertura = document.getElementById("est-abertura").value.trim();
     const padrao = document.getElementById("est-textarea").value;
-    return abertura ? padrao.replace("\n\n", () => "\n\n" + abertura + "\n\n") : padrao;
+    if (!abertura) return padrao;
+    if (document.getElementById("est-abertura").dataset.depoisDoAviso === "true") {
+      return padrao.replace("\n\n", () => "\n\n" + abertura + "\n\n");
+    }
+    return abertura + "\n\n" + padrao;
   }
 
   function atualizarBolhaEstudio() {
@@ -394,6 +447,7 @@
       });
       if (id !== pubEstudioId || opcoes !== opcoesEstudio()) return;
       previa = res.previa;
+      document.getElementById("est-editorial").textContent = res.resumo_editorial;
       opcoesBase = opcoes;
       document.getElementById("est-textarea").value = res.texto_mensagem;
       document.getElementById("est-preco-original").value = String(res.preco_original || "").replace(".", ",");

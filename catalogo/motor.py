@@ -1,7 +1,7 @@
 """Motor de fila, janelas de horário, cadência por canal/remetente e simulação auditável."""
 
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta
 import hashlib
 from uuid import uuid4
@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from django.core.exceptions import ValidationError
 from django.db import DatabaseError, transaction
-from django.db.models import Count, F, Q
+from django.db.models import Max, OuterRef, Q, Subquery
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 from django.utils.timezone import is_aware
@@ -23,9 +23,12 @@ from .coleta import (
 )
 from .conectores.mercado_livre import ErroColeta
 from .conectores.shopee import ErroShopee, obter_credenciais_shopee
-from .curadoria import diagnosticar_publicacao, obter_minutos_validade_observacao
+from .curadoria import (
+    LeituraFila, diagnosticar_lote, diagnosticar_publicacao, obter_minutos_validade_observacao,
+)
+from .preferencias import Produto, historicos_grupos, ordenar_grupo
 from .models import (
-    ESTADOS_PUBLICACAO_ABERTA,
+    Observacao,
     BuscaSalva,
     CanalDestino,
     ConfiguracaoMotor,
@@ -36,25 +39,31 @@ from .models import (
     Publicacao,
     TipoCanal,
 )
+from .travas import verificar_trava_motor
+from .operacao import compactar_ocioso, espera_falhas, proxima_coleta
+from .editorial import TextoEditorial, recentes
+from .entregas import despachar_oferta, resolver_modo_entrega
+from .pontuacao import Pontuacao, classificar_publicacoes, identidade_pontuacao, pontuar_lote, usa_pontuacao
 from .servicos import (
+    PreparacaoDesatualizada,
+    _resolver_copy_canal,
     _sincronizar_e_validar_prontidao,
+    chave_texto_automatico,
     aprovar_publicacao,
+    conferir_anuncio_shopee,
     despachar_reserva,
-    despachar_midia_ou_texto_telegram,
-    despachar_midia_ou_texto_whatsapp,
     enfileirar_para_curadoria,
 )
 from .telegram import (
     ErroTelegram,
     ErroTelegramIncerto,
-    enviar_mensagem_telegram,
     obter_token_telegram,
 )
-from .whatsapp import ErroWhatsApp, ErroWhatsAppIncerto
+from .whatsapp import ErroWhatsApp, ErroWhatsAppIncerto, verificar_configuracao
 
 
 PISO_CADENCIA_SEGUNDOS = 60
-RESERVA_BUSCA_SHOPEE = 5
+ANTECIPACAO_FILA_MINUTOS = 15
 
 
 @dataclass(frozen=True)
@@ -77,6 +86,8 @@ class DecisaoPublicacaoMotor:
     detalhe: str
     horario_previsto: datetime | None = None
     alerta_validade: str = ""
+    nota: Pontuacao | None = None
+    motivo_grupo: str = ""
 
     def para_json(self, fuso: ZoneInfo | None = None) -> dict:
         previsto_iso = None
@@ -94,6 +105,8 @@ class DecisaoPublicacaoMotor:
             "detalhe": self.detalhe,
             "horario_previsto": previsto_iso,
             "alerta_validade": self.alerta_validade,
+            "motivo_grupo": self.motivo_grupo,
+            **({"pontuacao": self.nota.total, "motivos_pontuacao": list(self.nota.motivos)} if self.nota else {}),
         }
 
 
@@ -270,6 +283,10 @@ def _avaliar_transporte_canal(canal: CanalDestino, token_telegram: str | None = 
                 "whatsapp_incompleto",
                 "Selecione o grupo ou canal de WhatsApp nas configurações antes do disparo automático.",
             )
+        try:
+            verificar_configuracao()
+        except ErroWhatsApp as exc:
+            return False, "whatsapp_incompleto", str(exc)
         return True, "", ""
 
     if canal.tipo != TipoCanal.TELEGRAM:
@@ -396,11 +413,105 @@ def _resolver_slot_fila(
     return None, "janela_fechada", "Não foi encontrado horário disponível nos próximos 14 dias."
 
 
-def _alerta_vencimento_previsto(pub: Publicacao, horario_previsto: datetime | None) -> str:
+class _AgendaFila:
+    """Projeção local de consumo das cotas por grupo e da cadência compartilhada."""
+
+    def __init__(self, agora):
+        self.agora = agora
+        self.contagem = {}
+        self.pisos = defaultdict(lambda: PISO_CADENCIA_SEGUNDOS)
+        self.por_remetente = {}
+        self.por_canal = dict(
+            Publicacao.objects.filter(estado__in=[
+                EstadoPublicacao.PUBLICADA, EstadoPublicacao.EXPIRADA, EstadoPublicacao.ENVIO_INCERTO,
+            ]).values("canal_id").annotate(
+                ultimo=Max(Coalesce("publicada_em", "envio_reservado_em", "tentativa_envio_em")),
+            ).values_list("canal_id", "ultimo")
+        )
+        for canal in CanalDestino.objects.all():
+            remetente = canal.remetente_efetivo()
+            self.pisos[remetente] = max(self.pisos[remetente], canal.intervalo_minimo_segundos)
+            ultimo = self.por_canal.get(canal.pk)
+            if ultimo and ultimo >= self.por_remetente.get(remetente, ultimo):
+                self.por_remetente[remetente] = ultimo
+
+    def proximo(self, canal, agendada_para=None):
+        remetente = canal.remetente_efetivo()
+        return _resolver_slot_fila(
+            canal=canal, agora=self.agora, agendada_para=agendada_para,
+            ultimo_canal=self.por_canal.get(canal.pk),
+            ultimo_remetente=self.por_remetente.get(remetente),
+            piso_remetente_segundos=self.pisos[remetente], contagem_dias=self.contagem,
+        )
+
+    def ocupar(self, canal, slot):
+        data = slot.astimezone(obter_fuso_canal(canal)).date()
+        self.contagem[canal.pk, data] += 1
+        self.por_canal[canal.pk] = slot
+        self.por_remetente[canal.remetente_efetivo()] = slot
+
+
+class _CapacidadeFila(_AgendaFila):
+    """Reserva o trabalho em aberto antes de admitir novas ofertas automáticas."""
+
+    def __init__(self, agora):
+        super().__init__(agora)
+        self.validade = timedelta(minutes=obter_minutos_validade_observacao())
+        self.limite = agora + min(self.validade, timedelta(minutes=ANTECIPACAO_FILA_MINUTOS))
+        self.cotas_agendadas = defaultdict(int)
+        self.agendadas = {}
+        self.pendentes = defaultdict(list)
+        ultima = Observacao.objects.filter(oferta_id=OuterRef("oferta_id")).order_by("-observado_em")
+        fila = Publicacao.objects.filter(
+            estado__in=[EstadoPublicacao.APROVADA, EstadoPublicacao.EM_REVISAO],
+            canal__ativo=True, canal__pausado=False,
+        ).exclude(busca_origem__abastecer_fila=False, busca_apenas_referencia=False).annotate(
+            ordem=Coalesce("agendada_para", "criada_em"),
+            conferencia=Subquery(ultima.values("observado_em")[:1]),
+            fim_oferta=Subquery(ultima.values("oferta_ate")[:1]),
+        ).select_related("canal", "oferta").order_by("ordem", "pk")
+        for pub in fila:
+            canal = pub.canal
+            if canal.requer_confirmacao_whatsapp:
+                continue
+            if pub.agendada_para and pub.agendada_para > agora:
+                # O planejador insere novas publicações antes das agendadas no futuro.
+                self.agendadas.setdefault(canal.remetente_efetivo(), pub)
+                dia = pub.agendada_para.astimezone(obter_fuso_canal(canal)).date()
+                self.cotas_agendadas[canal.pk, dia] += 1
+                continue
+            if not pub.conferencia or pub.conferencia + self.validade < agora:
+                continue
+            slot, _, _ = self.proximo(canal)
+            if (slot is None or slot >= self.limite or slot > pub.conferencia + self.validade
+                    or (pub.fim_oferta and pub.fim_oferta <= slot)):
+                continue
+            self.ocupar(canal, slot)
+            self.pendentes[canal.pk].append(pub.oferta)
+
+    def vaga(self, canal):
+        slot, _, _ = self.proximo(canal)
+        if slot is None or slot >= self.limite:
+            return None
+        chave = canal.pk, slot.astimezone(obter_fuso_canal(canal)).date()
+        if self.contagem[chave] + self.cotas_agendadas[chave] >= canal.limite_diario:
+            return None
+        remetente = canal.remetente_efetivo()
+        marcada = self.agendadas.get(remetente)
+        if marcada:
+            depois, _, _ = _proximo_instante_cadencia(
+                marcada.canal, slot if marcada.canal_id == canal.pk else None, slot,
+                piso_remetente_segundos=self.pisos[remetente],
+            )
+            if depois > marcada.agendada_para:
+                return None
+        return slot
+
+
+def _alerta_vencimento_previsto(pub: Publicacao, horario_previsto: datetime | None, ultima) -> str:
     if horario_previsto is None:
         return ""
     avisos: list[str] = []
-    ultima = pub.oferta.observacoes.order_by("-observado_em").first()
     if ultima is not None:
         vence_em = ultima.observado_em + timedelta(minutes=obter_minutos_validade_observacao())
         if horario_previsto > vence_em:
@@ -426,7 +537,7 @@ def _validar_instante_motor(agora: datetime | None) -> datetime:
     return efetivo
 
 
-def _paginas_da_busca_shopee(busca, canais, instante):
+def _paginas_da_busca_shopee(busca, canais, capacidade):
     primeira = 1
     if busca.ultima_coleta_remota_em:
         coleta_anterior = busca.identificador_coleta_automatica(busca.ultima_coleta_remota_em)
@@ -437,17 +548,7 @@ def _paginas_da_busca_shopee(busca, canais, instante):
     if busca.coleta_solicitada_em is not None:
         return primeira, MAX_PAGINAS_COLETA_SHOPEE
 
-    estados = (EstadoPublicacao.APROVADA,) if busca.auto_aprovar else (
-        EstadoPublicacao.APROVADA, EstadoPublicacao.EM_REVISAO,
-    )
-    validade = instante - timedelta(minutes=obter_minutos_validade_observacao())
-    fila = dict(
-        Publicacao.objects.filter(
-            busca_origem=busca, canal__in=canais, estado__in=estados,
-            oferta__observacoes__observado_em__range=(validade, instante),
-        ).values("canal_id").annotate(total=Count("pk", distinct=True)).values_list("canal_id", "total")
-    )
-    precisa_repor = any(fila.get(c.pk, 0) < min(RESERVA_BUSCA_SHOPEE, c.limite_diario) for c in canais)
+    precisa_repor = any(capacidade.vaga(c) is not None for c in canais)
     return primeira, MAX_PAGINAS_COLETA_SHOPEE if precisa_repor else 1
 
 
@@ -458,6 +559,7 @@ def coletar_fontes_automaticas_do_motor(
     busca_id: int | None = None,
     transporte_shopee=None,
     solicitacao: datetime | None = None,
+    registro_ciclo: ExecucaoMotor | None = None,
 ) -> int:
     """Executa coletas remotas periódicas ou atende uma solicitação do Hub para uma busca."""
     instante = _validar_instante_motor(agora)
@@ -488,38 +590,43 @@ def coletar_fontes_automaticas_do_motor(
         return 0
 
     novas_observacoes = 0
+    capacidade = None
     for busca in buscas:
         loja = busca.plataforma or Plataforma.SHOPEE
-        if loja == Plataforma.SHOPEE and not tem_credenciais_shopee:
-            if solicitacao is not None:
-                raise ValidationError("Configure a conexão com a Shopee para buscar ofertas.")
-            continue
         canais = [
             c
             for c in busca.canais_alvo_ativos()
-            if not c.pausado
+            if not c.pausado and not c.requer_confirmacao_whatsapp
             and c.aceita_plataforma(loja)
             and (canal_id is None or c.pk == canal_id)
         ]
         if not canais and busca.coleta_solicitada_em is None:
             continue
 
-        intervalo_min = max(5, int(busca.intervalo_coleta_minutos or 60))
-        if (
-            busca.coleta_solicitada_em is None
-            and busca.ultima_coleta_remota_em is not None
-            and instante < busca.ultima_coleta_remota_em + timedelta(minutes=intervalo_min)
-        ):
+        proxima = proxima_coleta(busca)
+        if not busca.coleta_solicitada_em and proxima and instante < proxima:
             continue
+        registro = BuscaSalva.objects.filter(
+            pk=busca.pk, abastecer_fila=busca.abastecer_fila, excluida_em__isnull=True,
+            coleta_solicitada_em=busca.coleta_solicitada_em,
+            ultima_coleta_remota_em=busca.ultima_coleta_remota_em,
+            falhas_coleta=busca.falhas_coleta,
+        )
 
-        termo_busca = (busca.termo or busca.categoria or "").strip()
+        termo_busca = (busca.termo or ("" if busca.categoria_shopee_id else busca.categoria)).strip()
         cat_destino = (busca.categoria or busca.termo or "Geral Shopee").strip()
         coleta_id = busca.identificador_coleta_automatica(instante)
+        if registro_ciclo is not None:
+            registro_ciclo.coletas += 1
         try:
+            if loja == Plataforma.SHOPEE and not tem_credenciais_shopee:
+                raise ValidationError("Configure a conexão com a Shopee para buscar ofertas.")
             if loja == Plataforma.MERCADO_LIVRE:
                 res = executar_coleta(categoria_id=busca.categoria_radar, coleta_id=coleta_id, limite=15)
             else:
-                primeira_pagina, max_paginas = _paginas_da_busca_shopee(busca, canais, instante)
+                if capacidade is None and busca.coleta_solicitada_em is None:
+                    capacidade = _CapacidadeFila(instante)
+                primeira_pagina, max_paginas = _paginas_da_busca_shopee(busca, canais, capacidade)
                 res = executar_coleta_shopee(
                     coleta_id=coleta_id,
                     keyword=termo_busca,
@@ -528,29 +635,113 @@ def coletar_fontes_automaticas_do_motor(
                     limite=15,
                     primeira_pagina=primeira_pagina,
                     max_paginas=max_paginas,
-                    preco_maximo=None if busca.considerar_cupom_no_preco_maximo else busca.preco_maximo,
-                    comissao_minima_pct=busca.comissao_minima_percentual,
-                    canais_para_link=canais if solicitacao is None else [],
-                    etiqueta_busca=f"busca{busca.pk}",
+                    preco_maximo=busca.preco_maximo,
+                    considerar_cupom_no_preco_maximo=busca.considerar_cupom_no_preco_maximo,
+                    **busca.filtros_shopee(),
+                    canais_para_link=[],  # Links somente após a seleção por grupo.
                     simular=False,
                     agora=instante,
                     transporte=transporte_shopee,
                 )
             novas_observacoes += res.novas
-            BuscaSalva.objects.filter(
-                pk=busca.pk, abastecer_fila=busca.abastecer_fila, excluida_em__isnull=True,
-                coleta_solicitada_em=busca.coleta_solicitada_em,
-                ultima_coleta_remota_em=busca.ultima_coleta_remota_em,
-            ).update(
+            registro.update(
                 ultima_coleta_remota_em=instante, coleta_solicitada_em=None,
+                falhas_coleta=0, retomar_coleta_em=None,
             )
         except (ErroColeta, ErroShopee, ValidationError):
+            if registro_ciclo is not None:
+                registro_ciclo.falhas_coleta += 1
+            falhas = busca.falhas_coleta + 1
+            registro.update(
+                falhas_coleta=falhas, coleta_solicitada_em=None,
+                retomar_coleta_em=(timezone.now() if agora is None else instante) + espera_falhas(falhas),
+            )
             if solicitacao is not None:
                 raise
             # Falha remota isolada não derruba o ciclo de despacho do motor.
             continue
 
     return novas_observacoes
+
+
+def _ordenar_candidatas(canal, fila, historico, pendentes, instante):
+    # Pontuar em conjunto inclusive quando várias buscas concorrem pela mesma vaga.
+    pontuaveis = {}
+    for i, (pub, diag) in enumerate(fila):
+        if usa_pontuacao(pub):
+            obs = diag.ultima_observacao
+            pontuaveis[i] = (identidade_pontuacao(pub.oferta, obs.preco_minimo_shopee), obs, diag.calculo_cupom)
+    notas = pontuar_lote(pontuaveis, instante)
+    ordenadas = [fila[i] for i in sorted(notas, key=lambda i: -notas[i].total)]
+    for i, candidata in zip(pontuaveis, ordenadas):
+        fila[i] = candidata
+    if canal.alternar_lojas:
+        por_loja = defaultdict(deque)
+        for candidata in fila:
+            por_loja[candidata[0].oferta.plataforma].append(candidata)
+        if len(por_loja) > 1:
+            ultima = pendentes[-1].plataforma if pendentes else None
+            fila = list(_intercalar_lojas(canal.pk, por_loja, ultima))
+    entradas = [(i, pub.oferta, True) for i, (pub, _) in enumerate(fila)]
+    recentes = [*historico, *(Produto.de_oferta(oferta) for oferta in pendentes)]
+    return deque(fila[i] for i, _ in ordenar_grupo(canal, entradas, recentes))
+
+
+def _motivo_vencimento(diag, slot, validade):
+    obs = diag.ultima_observacao
+    if slot > obs.observado_em + validade:
+        return "A conferência do preço vence antes do envio previsto."
+    if obs.oferta_ate and obs.oferta_ate <= slot:
+        return "A promoção termina antes do envio previsto."
+    cupom = diag.calculo_cupom.cupom
+    if cupom and cupom.valido_ate and cupom.valido_ate < slot:
+        return "O cupom vence antes do envio previsto."
+    return ""
+
+
+def _preparar_selecionada(pub, diag, instante, textos, transporte, emitir_shopee):
+    oferta, canal, busca = pub.oferta, pub.canal, pub.busca_origem
+    link = diag.link_ativo
+    if not link and emitir_shopee and oferta.plataforma == Plataforma.SHOPEE:
+        link, _ = emitir_link_shopee_para_canal(
+            oferta, canal, etiqueta_extra=f"busca{busca.pk}", agora=instante, transporte=transporte,
+        )
+    # Nenhuma chamada ao provedor de texto dentro das transações de escrita do motor.
+    obs = diag.ultima_observacao
+    chave = chave_texto_automatico(oferta, obs, canal)
+    texto = TextoEditorial("", obs.titulo, {"origem": "sem", "motivo": "Aguardando vínculo ou elegibilidade"})
+    if link and obs.elegivel is True:
+        # Só reutilizar com o mesmo perfil e as mesmas restrições de repetição.
+        historico = recentes(canal) if canal.estilo_mensagem != "classico" else ()
+        cache = (chave, historico)
+        if cache in textos:
+            texto = textos[cache]
+            if isinstance(texto, TextoEditorial):
+                texto = replace(texto, registro={**texto.registro, "reuso": True})
+        else:
+            texto = _resolver_copy_canal(oferta, obs, canal)
+            if not canal.usar_gancho_ia or getattr(texto, "registro", {}).get("origem") == "ia":
+                textos[cache] = texto
+    with sem_ia_externa(), transaction.atomic():
+        nova, criada = enfileirar_para_curadoria(
+            oferta=oferta, canal=canal, busca_origem=busca, criada_em=instante, automatica=True,
+            texto_preparado=(chave, texto),
+        )
+        if criada and busca.auto_aprovar:
+            aprovar_publicacao(nova, agora=instante)
+    return criada
+
+
+def _registrar_recusas(buscas, recusas):
+    for busca in buscas:
+        if not (busca.coletar_shopee_automaticamente and busca.ultima_coleta_remota_em and busca.pk in recusas):
+            continue
+        coleta_id = busca.identificador_coleta_automatica(busca.ultima_coleta_remota_em)
+        with transaction.atomic():
+            coleta = ExecucaoColeta.objects.select_for_update().filter(pk=coleta_id).only("recusas_fila").first()
+            if coleta and any(coleta.recusas_fila.get(k, []) != v for k, v in recusas[busca.pk].items()):
+                coleta.recusas_fila.update(recusas[busca.pk])
+                coleta.save(update_fields=["recusas_fila"])
 
 
 def abastecer_fila_pelas_buscas(
@@ -583,92 +774,143 @@ def abastecer_fila_pelas_buscas(
         emitir_links_shopee and (transporte_shopee is not None or (app_id_sh and secret_sh))
     )
 
-    abastecidas = 0
+    capacidade = _CapacidadeFila(instante)
+    grupos = {}
+    recusas = defaultdict(dict)
+    sondas = []
     for busca in buscas:
-        canais = [
-            c
-            for c in busca.canais_alvo_ativos()
-            if not c.pausado and (canal_id is None or c.pk == canal_id)
-        ]
-        if not canais:
-            continue
-        candidatos = list(busca.resultados(agora=instante)[:50])
-        if not candidatos:
-            continue
-
-        for canal in canais:
-            for oferta in candidatos:
-                if not canal.aceita_plataforma(oferta.plataforma):
-                    continue
-                if (
-                    pode_gerar_link_shopee
-                    and oferta.plataforma == Plataforma.SHOPEE
-                    and not oferta.links_afiliado.filter(canal=canal, ativo=True).exists()
-                ):
-                    try:
-                        emitir_link_shopee_para_canal(
-                            oferta,
-                            canal,
-                            etiqueta_extra=f"busca{busca.pk}",
-                            agora=instante,
-                            transporte=transporte_shopee,
-                        )
-                    except (ErroShopee, ValidationError):
-                        pass
-
-                # Rascunhos existentes e decisões humanas nunca são autoaprovados.
-                ultima = oferta.publicacoes.filter(canal=canal).first()
-                if ultima and ultima.estado in (*ESTADOS_PUBLICACAO_ABERTA, EstadoPublicacao.DESCARTADA):
-                    continue
-
-                sonda = Publicacao(
-                    oferta=oferta,
-                    canal=canal,
-                    busca_origem=busca,
-                    preco_referencia=oferta.preco_atual,
-                    criada_em=instante,
+        canais = []
+        for canal in busca.canais_alvo_ativos():
+            if canal.pausado or canal.requer_confirmacao_whatsapp or (canal_id is not None and canal.pk != canal_id):
+                continue
+            motivos = recusas[busca.pk][str(canal.pk)] = []
+            if capacidade.vaga(canal) is None:
+                motivos.append(
+                    f"{canal.nome} · Sem vaga nos próximos {ANTECIPACAO_FILA_MINUTOS} minutos dentro da validade do preço."
                 )
-                diag = diagnosticar_publicacao(sonda, agora=instante)
-                if busca.auto_aprovar:
-                    if diag.bloqueios or diag.deve_voltar_revisao:
-                        continue
-                    try:
-                        with transaction.atomic():
-                            pub, criada = enfileirar_para_curadoria(
-                                oferta=oferta, canal=canal, busca_origem=busca,
-                                criada_em=instante, automatica=True,
-                            )
-                            if criada:
-                                aprovar_publicacao(pub, agora=instante)
-                                abastecidas += 1
-                    except ValidationError:
-                        pass
-                else:
-                    bloqueio_repeticao_ou_idade = any(
-                        trecho in texto
-                        for texto in diag.bloqueios
-                        for trecho in ("há menos de", "envio incerto", "Observação vencida", "data futura")
-                    )
-                    if bloqueio_repeticao_ou_idade:
-                        continue
-                    try:
-                        _, criada = enfileirar_para_curadoria(
-                            oferta=oferta,
-                            canal=canal,
-                            busca_origem=busca,
-                            criada_em=instante, automatica=True,
-                        )
-                        if criada:
-                            abastecidas += 1
-                    except ValidationError:
-                        pass
+                continue
+            canais.append(canal)
+            grupos[canal.pk] = canal
+        if canais:
+            for oferta in busca.resultados(agora=instante)[:50]:
+                for canal in canais:
+                    sondas.append(Publicacao(
+                        oferta=oferta, canal=canal, busca_origem=busca,
+                        preco_referencia=oferta.preco_atual, criada_em=instante,
+                        consulta_shopee=busca.consulta_shopee if busca.coletar_shopee_automaticamente else [],
+                    ))
+    if not sondas:
+        _registrar_recusas(buscas, recusas)
+        return 0
+
+    def recusar(pub, motivo):
+        ref = f"ITEM {pub.oferta.vendedor_id}/{pub.oferta.anuncio_id} · {pub.canal.nome}"
+        recusas[pub.busca_origem_id][str(pub.canal_id)].append(f"{ref}: {motivo}")
+
+    leitura = LeituraFila(sondas, instante, selecao=True)
+    filas = defaultdict(list)
+    for pub in sondas:
+        canal, oferta, busca = pub.canal, pub.oferta, pub.busca_origem
+        aberta = leitura.abertas.get(leitura.chave(canal, oferta))
+        if aberta:
+            if aberta.busca_origem_id != busca.pk or aberta.oferta_id != oferta.pk:
+                recusar(pub, f"já existe publicação {aberta.get_estado_display().lower()}.")
+            continue
+        if (canal.pk, oferta.pk) in leitura.descartadas:
+            recusar(pub, "já existe publicação descartada.")
+            continue
+        diag = diagnosticar_publicacao(
+            pub, agora=instante, leitura=leitura, candidata=True,
+            pode_emitir_link=pode_gerar_link_shopee and oferta.plataforma == Plataforma.SHOPEE,
+        )
+        if not diag.pronta:
+            recusar(pub, " ".join(diag.bloqueios) or diag.motivo_retorno_revisao)
+            continue
+        filas[canal.pk].append((pub, diag))
+
+    historicos = historicos_grupos(grupos.values(), instante)
+    for pk, fila in filas.items():
+        filas[pk] = _ordenar_candidatas(
+            grupos[pk], fila, historicos.get(pk, ()), capacidade.pendentes[pk], instante,
+        )
+
+    abastecidas = 0
+    textos = {}
+    ocupadas = set()
+    falhas_link = set()
+
+    def prioridade(pk):
+        # Em caso de empate, atender o grupo com menos pendências e há mais tempo sem envio.
+        return (capacidade.vaga(grupos[pk]) or capacidade.limite, len(capacidade.pendentes[pk]),
+                capacidade.por_canal[pk].timestamp() if capacidade.por_canal.get(pk) else 0, pk)
+
+    # Recalcular a próxima vaga a cada admissão para não adiantar um grupo ainda fechado.
+    while filas:
+        pk = min(filas, key=prioridade)
+        canal, fila = grupos[pk], filas[pk]
+        slot = capacidade.vaga(canal)
+        if slot is None:
+            for pub, _ in fila:
+                recusar(pub, "Sem vaga nesta rodada. Aguarda nova seleção.")
+            del filas[pk]
+            continue
+        while fila:
+            pub, diag = fila.popleft()
+            chave = leitura.chave(canal, pub.oferta)
+            if chave in ocupadas:
+                recusar(pub, "já existe publicação na fila do grupo.")
+                continue
+            motivo = _motivo_vencimento(diag, slot, capacidade.validade)
+            if motivo:
+                recusar(pub, motivo)
+                continue
+            if not diag.link_ativo and pub.oferta.plataforma == Plataforma.SHOPEE and pk in falhas_link:
+                recusar(pub, "Emissão de links indisponível nesta rodada.")
+                continue
+            try:
+                criada = _preparar_selecionada(
+                    pub, diag, instante, textos, transporte_shopee, pode_gerar_link_shopee,
+                )
+            except PreparacaoDesatualizada as erro:
+                recusar(pub, " ".join(erro.messages))
+                fila.clear()
+                break
+            except ErroShopee:
+                falhas_link.add(pk)
+                recusar(pub, "Falha da Shopee ao emitir o link. Nova tentativa no próximo ciclo.")
+                continue
+            except ValidationError as erro:
+                recusar(pub, " ".join(erro.messages))
+                continue
+            ocupadas.add(chave)
+            if criada:
+                capacidade.ocupar(canal, slot)
+                capacidade.pendentes[pk].append(pub.oferta)
+                abastecidas += 1
+                break
+        if not fila:
+            del filas[pk]
+    _registrar_recusas(buscas, recusas)
     return abastecidas
 
 
-def _alternar_publicacoes_por_grupo(aprovadas, instante):
+def _intercalar_lojas(canal_id, por_loja, ultima=None):
     ordem_lojas = (Plataforma.SHOPEE, Plataforma.MERCADO_LIVRE, Plataforma.AMAZON)
+    if ultima is None:
+        ultima = (
+            Publicacao.objects.filter(canal_id=canal_id, publicada_em__isnull=False)
+            .order_by("-publicada_em", "-pk").values_list("oferta__plataforma", flat=True).first()
+        )
+    proxima = (ordem_lojas.index(ultima) + 1) % len(ordem_lojas) if ultima in ordem_lojas else 0
+    while any(por_loja.values()):
+        loja = ordem_lojas[proxima]
+        proxima = (proxima + 1) % len(ordem_lojas)
+        if por_loja[loja]:
+            yield por_loja[loja].popleft()
+
+
+def _alternar_publicacoes_por_grupo(aprovadas, diagnosticos):
     filas = defaultdict(lambda: defaultdict(deque))
-    diagnosticos = {}
     for pub in aprovadas:
         if pub.agendada_para is None and pub.canal.alternar_lojas:
             filas[pub.canal_id][pub.oferta.plataforma].append(pub)
@@ -677,32 +919,17 @@ def _alternar_publicacoes_por_grupo(aprovadas, instante):
     for canal_id, por_loja in filas.items():
         if len(por_loja) < 2:
             continue
-        for fila in por_loja.values():
-            for pub in tuple(fila):
-                diag = diagnosticar_publicacao(pub, agora=instante)
-                diagnosticos[pub.pk] = diag
-                if diag.bloqueios or diag.deve_voltar_revisao:
-                    fila.remove(pub)
-        ultima = (
-            Publicacao.objects.filter(canal_id=canal_id, publicada_em__isnull=False)
-            .order_by("-publicada_em", "-pk").values_list("oferta__plataforma", flat=True).first()
-        )
-        proxima = (ordem_lojas.index(ultima) + 1) % len(ordem_lojas) if ultima in ordem_lojas else 0
-        prontas = deque()
-        while any(por_loja.values()):
-            loja = ordem_lojas[proxima]
-            proxima = (proxima + 1) % len(ordem_lojas)
-            if por_loja[loja]:
-                prontas.append(por_loja[loja].popleft())
-        substituicoes[canal_id] = prontas
+        for loja, fila in por_loja.items():
+            por_loja[loja] = deque(pub for pub in fila if diagnosticos[pub.pk].pronta)
+        substituicoes[canal_id] = deque(_intercalar_lojas(canal_id, por_loja))
 
     ordenadas = []
     for pub in aprovadas:
         diag = diagnosticos.get(pub.pk)
-        if diag is not None and not diag.bloqueios and not diag.deve_voltar_revisao:
+        if pub.canal_id in substituicoes and pub.agendada_para is None and diag.pronta:
             pub = substituicoes[pub.canal_id].popleft()
         ordenadas.append(pub)
-    return ordenadas, diagnosticos
+    return ordenadas
 
 
 def planejar_fila_motor(
@@ -731,29 +958,18 @@ def planejar_fila_motor(
     if not aprovadas:
         return []
     diagnosticos = {}
+    notas = {}
+    motivos_grupo = {}
     if not config.pausa_global:
-        aprovadas, diagnosticos = _alternar_publicacoes_por_grupo(aprovadas, instante)
+        diagnosticos = diagnosticar_lote(aprovadas, instante)
+        aprovadas = _alternar_publicacoes_por_grupo(aprovadas, diagnosticos)
+        aprovadas, notas, motivos_grupo = classificar_publicacoes(aprovadas, diagnosticos, instante)
 
-    todos_canais = list(CanalDestino.objects.all().order_by("pk"))
-    mapa_remetente_ids: dict[str, list[int]] = {}
-    mapa_remetente_piso: dict[str, int] = {}
-    for c in todos_canais:
-        rem = c.remetente_efetivo()
-        mapa_remetente_ids.setdefault(rem, []).append(c.pk)
-        mapa_remetente_piso[rem] = max(
-            mapa_remetente_piso.get(rem, PISO_CADENCIA_SEGUNDOS),
-            int(c.intervalo_minimo_segundos or PISO_CADENCIA_SEGUNDOS),
-        )
-
-    ultimo_por_canal: dict[int, datetime | None] = {}
-    ultimo_por_remetente: dict[str, datetime | None] = {}
-    contagem_dias: dict[tuple[int, date], int] = {}
+    agenda = _AgendaFila(instante)
     decisoes: list[DecisaoPublicacaoMotor] = []
 
     for pub in aprovadas:
         canal = pub.canal
-        remetente = canal.remetente_efetivo()
-
         if config.pausa_global:
             complemento = f" ({config.motivo_pausa})" if config.motivo_pausa else ""
             decisoes.append(
@@ -778,7 +994,7 @@ def planejar_fila_motor(
                 codigo_motivo="busca_pausada", detalhe="A busca automática está pausada.",
             ))
             continue
-        diag = diagnosticos.get(pub.pk) or diagnosticar_publicacao(pub, agora=instante)
+        diag = diagnosticos[pub.pk]
         if diag.deve_voltar_revisao:
             decisoes.append(
                 DecisaoPublicacaoMotor(
@@ -824,6 +1040,10 @@ def planejar_fila_motor(
             )
             continue
 
+        espera = _espera_por_recusa(pub, canal, instante)
+        if espera:
+            decisoes.append(espera)
+            continue
         transporte_ok, cod_transp, txt_transp = _avaliar_transporte_canal(canal, token_telegram)
         if not transporte_ok and cod_transp == "canal_manual":
             decisoes.append(
@@ -840,21 +1060,8 @@ def planejar_fila_motor(
             )
             continue
 
-        if canal.pk not in ultimo_por_canal:
-            ultimo_por_canal[canal.pk] = ultimo_disparo_canais([canal.pk])
-        if remetente not in ultimo_por_remetente:
-            ultimo_por_remetente[remetente] = ultimo_disparo_canais(mapa_remetente_ids.get(remetente, [canal.pk]))
-
-        slot, cod_slot, motivo_slot = _resolver_slot_fila(
-            canal=canal,
-            agora=instante,
-            agendada_para=pub.agendada_para,
-            ultimo_canal=ultimo_por_canal[canal.pk],
-            ultimo_remetente=ultimo_por_remetente[remetente],
-            piso_remetente_segundos=mapa_remetente_piso.get(remetente, PISO_CADENCIA_SEGUNDOS),
-            contagem_dias=contagem_dias,
-        )
-        alerta = _alerta_vencimento_previsto(pub, slot)
+        slot, cod_slot, motivo_slot = agenda.proximo(canal, pub.agendada_para)
+        alerta = _alerta_vencimento_previsto(pub, slot, diag.ultima_observacao)
 
         if slot is None:
             decisoes.append(
@@ -871,12 +1078,7 @@ def planejar_fila_motor(
             )
             continue
 
-        tz = obter_fuso_canal(canal)
-        data_slot = slot.astimezone(tz).date()
-        contagem_dias[(canal.pk, data_slot)] = contagem_dias.get((canal.pk, data_slot), 0) + 1
-        ultimo_por_canal[canal.pk] = slot
-        ultimo_por_remetente[remetente] = slot
-
+        agenda.ocupar(canal, slot)
         if not transporte_ok:
             decisoes.append(
                 DecisaoPublicacaoMotor(
@@ -910,7 +1112,7 @@ def planejar_fila_motor(
                 )
             )
         else:
-            local_slot = slot.astimezone(tz)
+            local_slot = slot.astimezone(obter_fuso_canal(canal))
             detalhe_retencao = (
                 f"{motivo_slot} Horário previsto na fila: {local_slot:%d/%m/%Y às %H:%M:%S}."
             )
@@ -929,7 +1131,10 @@ def planejar_fila_motor(
                 )
             )
 
-    return decisoes
+    return [
+        replace(d, nota=notas.get(d.publicacao_id), motivo_grupo=motivos_grupo.get(d.publicacao_id, ""))
+        for d in decisoes
+    ]
 
 
 def prever_publicacao_no_motor(
@@ -943,6 +1148,16 @@ def prever_publicacao_no_motor(
         if decisao.publicacao_id == publicacao.pk:
             return decisao
     return None
+
+
+def _espera_por_recusa(pub, canal, instante):
+    if canal.retomar_envio_em and instante < canal.retomar_envio_em:
+        return DecisaoPublicacaoMotor(
+            publicacao_id=pub.pk, oferta_id=pub.oferta_id, oferta_titulo=pub.oferta.titulo,
+            canal_id=canal.pk, canal_nome=canal.nome, acao="retida",
+            codigo_motivo="aguardando_transporte", horario_previsto=canal.retomar_envio_em,
+            detalhe="Envio recusado pelo canal. Aguardando nova tentativa.",
+        )
 
 
 def _reservar_publicacao(publicacao_id, instante, token_telegram):
@@ -967,7 +1182,7 @@ def _reservar_publicacao(publicacao_id, instante, token_telegram):
         for c in CanalDestino.objects.select_for_update().filter(pk__in=ids_grupo).order_by("pk")
     }
     pub = (
-        Publicacao.objects.select_for_update()
+        Publicacao.objects.select_for_update(of=("self",))
         .select_related("oferta", "canal", "busca_origem", "link_afiliado", "cupom")
         .get(pk=publicacao_id)
     )
@@ -994,7 +1209,11 @@ def _reservar_publicacao(publicacao_id, instante, token_telegram):
             codigo_motivo="canal_pausado",
             detalhe="Envio automático pausado neste canal.",
         )
-    diag, motivo_devolucao = _sincronizar_e_validar_prontidao(pub, agora=instante)
+    espera = _espera_por_recusa(pub, canal, instante)
+    if espera:
+        return espera
+    with sem_ia_externa():
+        diag, motivo_devolucao = _sincronizar_e_validar_prontidao(pub, agora=instante)
     if motivo_devolucao:
         return DecisaoPublicacaoMotor(
             publicacao_id=pub.pk,
@@ -1107,7 +1326,7 @@ def _reservar_publicacao(publicacao_id, instante, token_telegram):
     return pub, diag, chave
 
 
-def _despachar_publicacao_telegram_com_lock(
+def _despachar_publicacao_com_lock(
     publicacao_id: int,
     *,
     instante: datetime,
@@ -1117,9 +1336,29 @@ def _despachar_publicacao_telegram_com_lock(
     imediato=False,
     preparar=None,
     relogio_real=False,
+    transporte_shopee=None,
 ) -> DecisaoPublicacaoMotor:
     """Aprovação imediata e reserva são inseparáveis. A chamada externa ocorre após o commit."""
     estado_anterior = EstadoPublicacao.APROVADA
+    previa = Publicacao.objects.select_related("oferta", "canal", "busca_origem").get(pk=publicacao_id)
+    try:
+        conferir_anuncio_shopee(previa, timezone.now() if relogio_real else instante, transporte_shopee)
+    except (ErroShopee, ValidationError) as exc:
+        temporario = isinstance(exc, ErroShopee)
+        motivo = "Shopee indisponível para conferência. Envio adiado." if temporario else " ".join(exc.messages)
+        if not temporario:
+            Publicacao.objects.filter(
+                pk=publicacao_id, estado=EstadoPublicacao.APROVADA, envio_reservado_em__isnull=True,
+                texto_mensagem=previa.texto_mensagem,
+            ).update(estado=EstadoPublicacao.EM_REVISAO, motivo_decisao=motivo[:240])
+        if imediato:
+            raise ValidationError(motivo) from exc
+        return DecisaoPublicacaoMotor(
+            publicacao_id=previa.pk, oferta_id=previa.oferta_id, oferta_titulo=previa.oferta.titulo,
+            canal_id=previa.canal_id, canal_nome=previa.canal.nome,
+            acao="retida" if temporario else "bloqueada_revisao",
+            codigo_motivo="revalidacao_shopee", detalhe=motivo,
+        )
     with transaction.atomic(durable=True):
         if imediato:
             atual = Publicacao.objects.select_for_update().get(pk=publicacao_id)
@@ -1133,6 +1372,7 @@ def _despachar_publicacao_telegram_com_lock(
                 raise ValidationError(plano.detalhe if plano else "A publicação não está pronta para envio.")
         if relogio_real:
             instante = timezone.now()
+        verificar_trava_motor()
         reserva = _reservar_publicacao(publicacao_id, instante, token_telegram)
         if isinstance(reserva, DecisaoPublicacaoMotor):
             if imediato:
@@ -1152,27 +1392,13 @@ def _despachar_publicacao_telegram_com_lock(
     deve_enviar_foto = bool(canal.enviar_foto)
     nome_transporte = "WhatsApp" if eh_whatsapp else "Telegram"
     try:
-        if eh_whatsapp:
-            message_id, saiu_com_foto = despachar_reserva(
-                pub, despachar_midia_ou_texto_whatsapp,
-                jid=chat_id,
-                texto=texto_envio,
-                imagem_url=url_foto,
-                enviar_foto=deve_enviar_foto,
-                cliente_http=cliente_http,
-                cliente_imagem=cliente_imagem,
-            )
-        else:
-            message_id, saiu_com_foto = despachar_reserva(
-                pub, despachar_midia_ou_texto_telegram,
-                chat_id=chat_id,
-                texto=texto_envio,
-                imagem_url=url_foto,
-                enviar_foto=deve_enviar_foto,
-                token=chave,
-                cliente_http=cliente_http,
-                cliente_imagem=cliente_imagem,
-            )
+        resultado_envio = despachar_reserva(
+            pub, despachar_oferta, tipo=canal.tipo, destino=chat_id, texto=texto_envio,
+            imagem_url=url_foto, enviar_foto=deve_enviar_foto, token_telegram=chave,
+            cliente_http=cliente_http, cliente_imagem=cliente_imagem,
+        )
+        message_id, saiu_com_foto = resultado_envio
+        modo_entrega = resolver_modo_entrega(resultado_envio, saiu_com_foto=saiu_com_foto)
     except ValidationError as exc:
         return DecisaoPublicacaoMotor(
             publicacao_id=publicacao_id, oferta_id=oferta_id, oferta_titulo=oferta_titulo,
@@ -1202,8 +1428,14 @@ def _despachar_publicacao_telegram_com_lock(
         )
     except (ErroTelegram, ErroWhatsApp) as exc:
         with transaction.atomic():
+            destino = CanalDestino.objects.select_for_update().get(pk=canal.pk)
             pub_recusada = Publicacao.objects.select_for_update().get(pk=publicacao_id)
             if pub_recusada.reserva_corresponde(pub.tentativa_id, instante):
+                if not imediato:
+                    destino.recusas_envio += 1
+                    referencia = timezone.now() if relogio_real else instante
+                    destino.retomar_envio_em = referencia + espera_falhas(destino.recusas_envio)
+                    destino.save(update_fields=["recusas_envio", "retomar_envio_em"])
                 pub_recusada.estado = estado_anterior
                 pub_recusada.envio_reservado_em = None
                 pub_recusada.detalhe_incerteza = ""
@@ -1220,6 +1452,10 @@ def _despachar_publicacao_telegram_com_lock(
         )
 
     with transaction.atomic():
+        if canal.recusas_envio:
+            CanalDestino.objects.filter(pk=canal.pk, recusas_envio=canal.recusas_envio).update(
+                recusas_envio=0, retomar_envio_em=None,
+            )
         pub_final = Publicacao.objects.select_for_update().get(pk=publicacao_id)
         if not pub_final.reserva_corresponde(pub.tentativa_id, instante):
             if (pub_final.estado == EstadoPublicacao.APROVADA and not pub_final.id_mensagem_externa
@@ -1236,6 +1472,7 @@ def _despachar_publicacao_telegram_com_lock(
         else:
             pub_final.id_mensagem_externa = str(message_id)
             pub_final.enviada_com_foto = saiu_com_foto
+            pub_final.modo_entrega = modo_entrega
             pub_final.estado = EstadoPublicacao.PUBLICADA
             pub_final.publicada_em = timezone.now() if relogio_real else instante
             pub_final.envio_reservado_em = None
@@ -1245,6 +1482,7 @@ def _despachar_publicacao_telegram_com_lock(
                 update_fields=[
                     "id_mensagem_externa",
                     "enviada_com_foto",
+                    "modo_entrega",
                     "estado",
                     "publicada_em",
                     "envio_reservado_em",
@@ -1252,7 +1490,11 @@ def _despachar_publicacao_telegram_com_lock(
                     "motivo_republicacao",
                 ]
             )
-    modo_saida = "com foto" if saiu_com_foto else "em texto"
+    modo_saida = {
+        "cartao": "como cartão clicável",
+        "foto": "com foto",
+        "texto": "em texto",
+    }.get(modo_entrega, "com foto" if saiu_com_foto else "em texto")
     return DecisaoPublicacaoMotor(
         publicacao_id=publicacao_id,
         oferta_id=oferta_id,
@@ -1267,7 +1509,7 @@ def _despachar_publicacao_telegram_com_lock(
 
 
 def enviar_publicacao_planejada(publicacao, *, agora=None, preparar=None):
-    resultado = _despachar_publicacao_telegram_com_lock(
+    resultado = _despachar_publicacao_com_lock(
         publicacao.pk, instante=_validar_instante_motor(agora), imediato=True,
         preparar=preparar, relogio_real=agora is None,
     )
@@ -1287,6 +1529,7 @@ def executar_ciclo_motor(
     cliente_http=None,
     cliente_imagem=None,
     transporte_shopee=None,
+    continuo=False,
 ) -> ExecucaoMotor:
     """Executa um ciclo completo do motor (simulação ou execução) e persiste ExecucaoMotor."""
     if not isinstance(simular, bool):
@@ -1296,6 +1539,7 @@ def executar_ciclo_motor(
     instante = _validar_instante_motor(agora)
 
     execucao = ExecucaoMotor.objects.create(
+        iniciada_em=timezone.now(), continuo=continuo and not simular,
         modo=ExecucaoMotor.Modo.SIMULACAO if simular else ExecucaoMotor.Modo.EXECUCAO,
         estado=ExecucaoMotor.Estado.EM_ANDAMENTO,
         instante_referencia=instante,
@@ -1311,11 +1555,12 @@ def executar_ciclo_motor(
             decisoes_finais = plano
         else:
             coletar_fontes_automaticas_do_motor(
-                agora=instante,
+                agora=agora, registro_ciclo=execucao,
                 canal_id=canal_id,
                 busca_id=busca_id,
                 transporte_shopee=transporte_shopee,
             )
+            instante = _validar_instante_motor(agora)
             abastecidas = abastecer_fila_pelas_buscas(
                 agora=instante,
                 canal_id=canal_id,
@@ -1323,6 +1568,7 @@ def executar_ciclo_motor(
                 emitir_links_shopee=True,
                 transporte_shopee=transporte_shopee,
             )
+            instante = _validar_instante_motor(agora)
             plano = planejar_fila_motor(
                 agora=instante, canal_id=canal_id, busca_id=busca_id, token_telegram=token_telegram
             )
@@ -1346,19 +1592,21 @@ def executar_ciclo_motor(
                             canal_id=pub_obj.canal_id,
                             canal_nome=pub_obj.canal.nome,
                             acao="retida",
-                            codigo_motivo="limite_ciclo",
+                            codigo_motivo="limite_ciclo", nota=item_plano.nota, motivo_grupo=item_plano.motivo_grupo,
                             detalhe=f"Aguardando próximo ciclo (limite de {max_por_ciclo} envio(s) por ciclo atingido).",
                         )
                     )
                     continue
-                decisao_exec = _despachar_publicacao_telegram_com_lock(
+                decisao_exec = _despachar_publicacao_com_lock(
                     pub_id,
-                    instante=instante, relogio_real=agora is None,
+                    instante=instante, relogio_real=agora is None, transporte_shopee=transporte_shopee,
                     token_telegram=token_telegram,
                     cliente_http=cliente_http,
                     cliente_imagem=cliente_imagem,
                 )
-                decisoes_finais.append(decisao_exec)
+                decisoes_finais.append(replace(
+                    decisao_exec, nota=item_plano.nota, motivo_grupo=item_plano.motivo_grupo,
+                ))
                 if decisao_exec.acao in {"enviada", "erro_envio"}:
                     despachos_realizados += 1
 
@@ -1382,6 +1630,8 @@ def executar_ciclo_motor(
             update_fields=[
                 "estado",
                 "concluida_em",
+                "coletas",
+                "falhas_coleta",
                 "abastecidas",
                 "avaliadas",
                 "prontas_agora",
@@ -1392,10 +1642,10 @@ def executar_ciclo_motor(
                 "decisoes",
             ]
         )
-        return execucao
+        return compactar_ocioso(execucao) if execucao.continuo else execucao
     except Exception as exc:
         execucao.estado = ExecucaoMotor.Estado.FALHA
         execucao.concluida_em = timezone.now()
-        execucao.resumo_erro = str(exc)[:1000]
-        execucao.save(update_fields=["estado", "concluida_em", "resumo_erro"])
+        execucao.resumo_erro = type(exc).__name__
+        execucao.save(update_fields=["estado", "concluida_em", "resumo_erro", "coletas", "falhas_coleta"])
         raise

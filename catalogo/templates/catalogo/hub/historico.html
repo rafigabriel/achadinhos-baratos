@@ -1,0 +1,50 @@
+{% extends 'catalogo/hub/base_hub.html' %}
+{% block title %}Histórico do motor{% endblock %}
+{% block page_title %}Histórico do motor{% endblock %}
+{% block page_subtitle %}Acompanhe a automação e confira as decisões dos últimos 30 dias.{% endblock %}
+{% block content %}
+<section class="hub-card">
+  <h2 class="hub-card-title">{% if cfg_motor.pausa_global %}Envios pausados{% elif not servico_ativo %}Motor sem sinal recente{% elif cfg_motor.falhas_motor %}Motor em recuperação{% else %}Motor ativo{% endif %}</h2>
+  <p>Último sinal · {{ cfg_motor.servico_visto_em|date:'d/m H:i:s'|default:'Sem sinal' }}</p>
+  {% if cfg_motor.falhas_motor %}<p class="hub-alert warning">{{ cfg_motor.falhas_motor }} falha(s) consecutiva(s) · Retomada prevista a partir de {{ cfg_motor.retomar_motor_em|date:'d/m H:i:s' }}</p>{% endif %}
+  <p>WhatsApp · {{ integracoes.whatsapp.connected|yesno:"Conectado,Sem conexão,Sem conexão" }}</p>
+  <p class="hub-help">Configuração das integrações · Shopee {{ integracoes.shopee|yesno:"✓,—" }} · Mercado Livre {{ integracoes.mercado_livre|yesno:"✓,—" }} · Gemini {{ integracoes.gemini|yesno:"✓,—" }} · Telegram {{ integracoes.telegram|yesno:"✓,—" }}</p>
+  {% for busca in fontes_com_falha %}<p>{{ busca.nome }} · {{ busca.falhas_coleta }} falha(s) de coleta. Último sucesso em {{ busca.ultima_coleta_remota_em|date:'d/m H:i'|default:'nenhuma coleta' }}.</p>{% endfor %}
+  {% for grupo in recusas %}<p>{{ grupo.nome }} · {{ grupo.recusas_envio }} recusa(s). Novo envio permitido a partir de {{ grupo.retomar_envio_em|date:'d/m H:i:s' }}.</p>{% endfor %}
+  <div class="hub-actions">
+    <a class="btn btn-sm" href="{% url 'hub_automacao' %}">Ver próximas buscas</a>
+    <a class="btn btn-sm" href="{% url 'hub_canais' %}">Ver grupos</a>
+    {% if contagens_menu.envio_incerto %}<a class="btn btn-sm" href="{% url 'hub_fila' %}?aba=envio_incerto">Conferir envios ({{ contagens_menu.envio_incerto }})</a>{% endif %}
+  </div>
+</section>
+<section class="hub-card" style="margin-top:16px;">
+  <div class="hub-actions">
+    <a class="btn btn-sm {% if modo == 'execucao' %}btn-primary{% endif %}" href="?modo=execucao">Execuções reais</a>
+    <a class="btn btn-sm {% if modo == 'simulacao' %}btn-primary{% endif %}" href="?modo=simulacao">Simulações</a>
+  </div>
+  {% include 'catalogo/hub/paginacao.html' %}
+  <ul class="hub-list">
+    {% for ciclo in pagina %}
+      <li id="ciclo-{{ ciclo.pk }}">
+        <strong>{{ ciclo.iniciada_em|date:'d/m/Y H:i:s' }} · {{ ciclo.get_estado_display }}</strong>
+        {% if ciclo.ciclos > 1 %}
+          <p class="hub-help">{{ ciclo.ciclos }} ciclos sem publicações até {{ ciclo.concluida_em|date:'H:i:s' }}</p>
+        {% elif ciclo.estado == 'falha' %}
+          <p class="hub-help">Ciclo interrompido. Confira os envios em dúvida e o próximo ciclo antes de repetir qualquer ação.</p>
+        {% elif ciclo.estado == 'concluida' %}
+          {% if ciclo.coletas %}<p class="hub-help">Coletas {{ ciclo.coletas }} · Falhas de coleta {{ ciclo.falhas_coleta }}</p>{% endif %}
+          <p class="hub-help">Na fila +{{ ciclo.abastecidas }} · Avaliadas {{ ciclo.avaliadas }} · Liberadas {{ ciclo.prontas_agora }} · Enviadas {{ ciclo.enviadas }} · Retidas {{ ciclo.retidas }} · Revisão {{ ciclo.devolvidas_revisao }} · Erros {{ ciclo.erros }}</p>
+          {% if ciclo.avaliadas %}
+            {% if ciclo.itens == None %}
+              <a class="btn btn-sm" href="{% querystring ciclo=ciclo.pk %}#ciclo-{{ ciclo.pk }}">Ver decisões</a>
+            {% else %}
+              {% for item in ciclo.itens %}<p>#{{ item.id }} · {{ item.grupo }} · {{ item.acao }} ({{ item.motivo }})</p>
+              {% empty %}<p class="hub-help">Detalhes já removidos. O resumo permanece disponível.</p>{% endfor %}
+            {% endif %}
+          {% endif %}
+        {% endif %}
+      </li>
+    {% empty %}<li>Nenhum ciclo registrado neste modo.</li>{% endfor %}
+  </ul>
+</section>
+{% endblock %}
